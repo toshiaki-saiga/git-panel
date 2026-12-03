@@ -41,7 +41,7 @@ Cursor のソースコントロール画面のように、コミット・pull・
    同じくターミナルで実行します。`~/.claude/mods/git-panel` にファイルが入ります。
 
    ```bash
-   mkdir -p ~/.claude/mods && gh repo clone toshiaki-saiga/git-panel-public ~/.claude/mods/git-panel
+   mkdir -p ~/.claude/mods && gh repo clone toshiaki-saiga/git-panel ~/.claude/mods/git-panel
    ```
 
 3. **Claude Code に、このフォルダを mod の置き場所として登録する**
