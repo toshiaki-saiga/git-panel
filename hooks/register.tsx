@@ -893,6 +893,10 @@ export const register: Register = on => {
             onSubmit={value => generate($, value)}
           />
           <Box flexDirection="row" gap="sm" flexWrap="wrap">
+            {/* ターミナルでは欄の横の「✨」が入力中しか出ないため、いつでも押せるボタンを別に置く */}
+            {e.surface === 'terminal' && (
+              <Button key="generate" label="✨ 作成" onPress={() => generate($, text)} />
+            )}
             {canCommit ? (
               <Button key="commit" variant="primary" label={`✓ すべてコミット (${changed})`} onPress={() => commit($)} />
             ) : (

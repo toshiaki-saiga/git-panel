@@ -631,3 +631,24 @@ test('cancel leaves the branch alone', async ($, on) => {
   expect(ran.some(args => args.startsWith('git branch') || args.startsWith('git switch'))).toBe(false)
   await ui.unmount()
 })
+
+// ターミナルでは欄の横の「✨」が入力中しか出ないので、ボタンの列にも置く
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the generate button ${surface === 'terminal' ? 'shows' : 'is left to the field'} on ${surface}`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 0, behind: 0, files: [{ code: ' M', path: 'a.txt' }], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(Boolean(await ui.find({ type: 'Button', key: 'generate' }))).toBe(surface === 'terminal')
+    expect(await ui.find({ type: 'Input', key: 'message' })).toBeTruthy()
+    await ui.unmount()
+  })
+}
