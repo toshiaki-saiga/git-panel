@@ -25,7 +25,7 @@ Cursor のソースコントロール画面のように、コミット・pull・
 
 - Claude Code（mod に対応した版。動作確認は 2.1.319）
 - Git
-- このリポジトリを見られる GitHub アカウント（非公開リポジトリのため）
+- GitHub アカウント（GitHub CLI へのログインに使う）
 - GitHub CLI（`gh`）。導入と、パネルからのプルリクエスト作成に使う。入っていなければ、ターミナルで `brew install gh` を実行して入れる
 
 ### 手順
@@ -41,7 +41,7 @@ Cursor のソースコントロール画面のように、コミット・pull・
    同じくターミナルで実行します。`~/.claude/mods/git-panel` にファイルが入ります。
 
    ```bash
-   mkdir -p ~/.claude/mods && gh repo clone toshiaki-saiga/git-panel ~/.claude/mods/git-panel
+   mkdir -p ~/.claude/mods && gh repo clone toshiaki-saiga/git-panel-public ~/.claude/mods/git-panel
    ```
 
 3. **Claude Code に、このフォルダを mod の置き場所として登録する**
