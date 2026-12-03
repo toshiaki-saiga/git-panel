@@ -1,0 +1,8 @@
+# 秘密情報（実際の値はGitに入れない）
+.env
+.env.*
+!.env.example
+
+# 自動で作られるもの
+node_modules/
+.DS_Store

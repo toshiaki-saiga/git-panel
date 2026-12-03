@@ -1,0 +1,14 @@
+{
+  "name": "local-mods-git",
+  "owner": {
+    "name": "saigatoshiaki"
+  },
+  "plugins": [
+    {
+      "name": "git-panel",
+      "source": "./",
+      "description": "Cursorのソースコントロール風パネル（未コミット・未pull・未pushの表示とコミット/pull/pushボタン）"
+    }
+  ],
+  "description": "saigatoshiaki のローカルmod（Git操作パネル）"
+}

@@ -1,0 +1,107 @@
+# git-panel
+
+Claude Code（デスクトップアプリ・ターミナル）の横に、Git の状態と操作ボタンをまとめたパネルを出す mod です。
+Cursor のソースコントロール画面のように、コミット・pull・push をボタンだけで行えます。
+
+## できること
+
+- **状態の表示**：未コミットの変更、pull していないコミット、push していないコミットの件数
+- **コミット**：メッセージ欄の右の「✨」で、Claude が変更内容を読んでコミットメッセージを作成（「feat:」「fix:」などの種類つき）
+- **pull / push / 更新**：ボタン1つで実行。GitHub の確認は5分おきに自動で行う
+- **プルリクエストの作成**：main 以外のブランチで「⇄ PRを作成」を押すと、Claude が main との違いを読んでタイトルと説明を書き、そのまま GitHub に作成（GitHub CLI `gh` を使用。先に push が必要）
+- **ブランチの削除**：main 以外のブランチにいるとき「✕ このブランチを削除」で、確認のあと main に切り替えて、このMacから削除（GitHub 側には残る。main に取り込まれていない変更があるときは削除しない）
+- **ブランチの切り替え**：手元のブランチに加え、GitHub 側にだけあるブランチ（クラウドのセッションが作ったものなど）も選んで取り込める
+- **変更の破棄**：ファイルごと、またはすべて。確認つきで、直後なら「↶ 元に戻す」で復活できる
+- **履歴**：直近20件のコミットをタイムラインで表示
+- **コンテキストの使用割合**：Claude の会話の記憶の容量をバーで表示（30%超で黄、50%超で赤）
+- **GitHub で開く**：リポジトリのページをブラウザで開くリンク
+- **使い方**：パネル右上の「？ 使い方」で、非エンジニア向けの説明を表示
+
+パネルは、セッションを開いたフォルダ（Git で管理しているフォルダ）を対象にします。
+
+## 別の PC に導入する手順
+
+### 準備するもの
+
+- Claude Code（mod に対応した版。動作確認は 2.1.319）
+- Git
+- このリポジトリを見られる GitHub アカウント（非公開リポジトリのため）
+- GitHub CLI（`gh`）。導入と、パネルからのプルリクエスト作成に使う。入っていなければ、ターミナルで `brew install gh` を実行して入れる
+
+### 手順
+
+1. **GitHub にログインする**
+   「ターミナル」アプリを開き、次を実行します。画面の案内に沿ってブラウザでログインします。
+
+   ```bash
+   gh auth login
+   ```
+
+2. **このリポジトリを決まった場所にコピー（clone）する**
+   同じくターミナルで実行します。`~/.claude/mods/git-panel` にファイルが入ります。
+
+   ```bash
+   mkdir -p ~/.claude/mods && gh repo clone toshiaki-saiga/git-panel ~/.claude/mods/git-panel
+   ```
+
+3. **Claude Code に、このフォルダを mod の置き場所として登録する**
+
+   ```bash
+   claude plugin marketplace add ~/.claude/mods/git-panel
+   ```
+
+4. **mod を入れて有効にする**
+
+   ```bash
+   claude plugin install git-panel@local-mods-git --scope user
+   ```
+
+5. **入ったか確認する**
+   次を実行し、`git-panel@local-mods-git` が「✔ enabled」になっていれば成功です。
+
+   ```bash
+   claude plugin list
+   ```
+
+6. **新しいセッションを開く**
+   Claude Code で、Git で管理しているフォルダを指定して新しいセッションを開くと、パネルが自動で表示されます。
+   閉じてしまったときは、メッセージ欄に `/git-panel` と入力すると開き直せます。
+
+## 更新するとき
+
+別の PC で直した内容を取り込むときは、ターミナルで次を実行し、新しいセッションを開きます。
+
+```bash
+git -C ~/.claude/mods/git-panel pull
+```
+
+パネルは `~/.claude/mods/git-panel` のファイルを直接読み込みます。push しなくても、ファイルを保存すれば次の新しいセッションから反映されます（コミット前の書きかけの状態も反映されるので注意）。
+
+## 外すとき
+
+ターミナルで次を実行します。ファイルは残るので、不要ならフォルダ `~/.claude/mods/git-panel` をゴミ箱に移してください。
+
+```bash
+claude plugin uninstall git-panel@local-mods-git --scope user
+```
+
+```bash
+claude plugin marketplace remove local-mods-git
+```
+
+## 注意
+
+- `.gitignore` に書いたファイルは、パネルからコミットしても push されません。パスワードなどの秘密を書いたファイル（`.env` など）が `.gitignore` に入っているか、最初に確かめてください。
+- 「✨」のメッセージ作成と「⇄ PRを作成」は、変更内容（差分）を Claude に送ります。
+- 「⇄ PRを作成」は確認なしで、そのまま GitHub にプルリクエストを作ります。
+
+## ファイル構成
+
+| ファイル | 中身 |
+|---|---|
+| `hooks/register.tsx` | パネルの本体（表示と Git の操作） |
+| `hooks/help.ts` | 「？ 使い方」に出す説明文 |
+| `hooks/register.test.tsx` | 自動テスト（`claude plugin test .` で実行） |
+| `types/index.d.ts` | パネルが保存する値の型 |
+| `.claude-plugin/plugin.json` | mod の名前とバージョン |
+| `.claude-plugin/marketplace.json` | 導入手順 3・4 で使う登録情報 |

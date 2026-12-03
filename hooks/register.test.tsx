@@ -1,0 +1,594 @@
+import { expect, test } from 'claude-code/testing'
+
+import { ago, contextBar, parseBranches, parseLog, parseStatus, refTags, splitPrText, timeline, toWebUrl } from './register'
+import type { RefTag } from '../types'
+
+test('history rows are joined by a vertical line like a timeline', () => {
+  const commit = (graph: string, hash: string) =>
+    ({ graph, hash, subject: hash, refs: [] as RefTag[], time: 0, mark: null })
+  const rows = timeline([
+    commit('●', 'a'),
+    commit('●', 'b'),
+    commit('●', 'c'),
+  ])
+  expect(rows.map(row => row.graph)).toEqual(['●', '│', '●', '│', '●'])
+  expect(rows.map(row => Boolean(row.bridge))).toEqual([false, true, false, true, false])
+
+  const branched = timeline([
+    commit('●   ', 'm'),
+    { graph: '|\\  ', hash: null, subject: '', refs: [], time: null, mark: null },
+    commit('| ●', 'x'),
+    commit('●', 'y'),
+  ])
+  expect(branched.map(row => row.graph)).toEqual(['●   ', '│\\  ', '│ ●', '│ │', '●'])
+})
+
+test('remote addresses become web URLs without any credentials', () => {
+  expect(toWebUrl('git@github.com:owner/repo.git\n')).toBe('https://github.com/owner/repo')
+  expect(toWebUrl('https://github.com/owner/repo.git')).toBe('https://github.com/owner/repo')
+  expect(toWebUrl('https://user:secret@github.com/owner/repo.git')).toBe('https://github.com/owner/repo')
+  expect(toWebUrl('ssh://git@gitlab.example.com:2222/team/app.git')).toBe('https://gitlab.example.com/team/app')
+  expect(toWebUrl('/Users/me/origin.git')).toBe(null)
+})
+
+test('the repository link shows for this folder only', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    if (e.key === 'web') return { value: { value: { path: '/repo', url: 'https://github.com/o/r' }, version: 1 } }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Link', text: /GitHubで開く/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('context bar fills by percent and turns yellow then red', () => {
+  const low = contextBar(15, 40)
+  expect(low.filled.length + low.empty.length).toBe(20)
+  expect(low.filled.length).toBe(3)
+  expect(low.level).toBe('#C8C8C8')
+  expect(contextBar(30, 40).level).toBe('#C8C8C8')
+  expect(contextBar(31, 40).level).toBe('warning')
+  expect(contextBar(50, 40).level).toBe('warning')
+  expect(contextBar(51, 40).level).toBe('error')
+  expect(low.filled).toBe('▃▃▃')
+  expect(low.empty[0]).toBe('▃')
+  expect(contextBar(0, 40).filled).toBe('')
+})
+
+for (const isHelp of [false, true]) {
+  test(`help button ${isHelp ? 'opens the manual' : 'is shown quietly'}`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'showHelp') return { value: { value: isHelp, version: 1 } }
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ type: 'Button', key: 'help' })).toBeTruthy()
+    expect(Boolean(await ui.find({ type: 'Text', text: /このパネルの使い方/ }))).toBe(isHelp)
+    expect(Boolean(await ui.find({ type: 'Text', text: /まず覚える4つの言葉/ }))).toBe(isHelp)
+    expect(Boolean(await ui.find({ type: 'Button', key: 'push' }))).toBe(!isHelp)
+    await ui.unmount()
+  })
+}
+
+test('context usage shows at the top of the pane', async ($, on) => {
+  on('session.cwd', () => ({ value: '/project' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'contextPercent') return { value: { value: 42, version: 1 } }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /コンテキスト/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /42%/ })).toBeTruthy()
+    await ui.unmount()
+  }
+})
+
+test('branches used by another worktree are left out', () => {
+  const S = '\x1f'
+  const out = [`feature/a${S}`, `main${S}/repo`, `other${S}/repo-wt`].join('\n')
+  expect(parseBranches(out, '', 'main').map(b => b.name)).toEqual(['feature/a', 'main'])
+})
+
+test('GitHub-only branches are added, local ones are not repeated', () => {
+  const S = '\x1f'
+  const local = [`main${S}/repo`, `other${S}/repo-wt`].join('\n')
+  const remote = ['origin', 'origin/main', 'origin/other', 'origin/claude/fix-a'].join('\n')
+  expect(parseBranches(local, remote, 'main')).toEqual([
+    { name: 'main', remote: null },
+    { name: 'claude/fix-a', remote: 'origin/claude/fix-a' },
+  ])
+})
+
+test('a GitHub-only branch shows in the picker with its label', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    if (e.key === 'branches') {
+      return { value: { value: { shape: 'branches-2', value: [
+        { name: 'main', remote: null },
+        { name: 'claude/fix-a', remote: 'origin/claude/fix-a' },
+      ] }, version: 1 } }
+    }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Select', key: 'branch' })).toBeTruthy()
+  await ui.unmount()
+})
+
+for (const [names, hasSelect] of [[['main'], false], [['main', 'feature/a'], true]] as const) {
+  test(`branch picker ${hasSelect ? 'shows' : 'hides'} with ${names.length} branch(es)`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      if (e.key === 'branches') {
+        const value = names.map(name => ({ name, remote: null }))
+        return { value: { value: { shape: 'branches-2', value }, version: 1 } }
+      }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(Boolean(await ui.find({ type: 'Select', key: 'branch' }))).toBe(hasSelect)
+    if (!hasSelect) expect(await ui.find({ type: 'Text', text: /ブランチ: main/ })).toBeTruthy()
+    await ui.unmount()
+  })
+}
+
+test('same-name local and GitHub branches merge into one tag', () => {
+  expect(refTags('HEAD -> refs/heads/main, refs/remotes/origin/main, refs/remotes/origin/HEAD')).toEqual([
+    { name: 'main', where: 'both' },
+  ])
+  expect(refTags('refs/heads/feature/x, refs/remotes/origin/feature/y')).toEqual([
+    { name: 'feature/x', where: 'local' },
+    { name: 'feature/y', where: 'github' },
+  ])
+  expect(refTags('')).toEqual([])
+})
+
+test('git log --graph output becomes rows with refs and marks', () => {
+  const S = '\x1f'
+  const out = [
+    `* ${S}aaa1111${S}100${S}HEAD -> refs/heads/main, refs/remotes/origin/HEAD${S}feat: 新機能`,
+    `*   ${S}bbb2222${S}90${S}refs/remotes/origin/main, tag: refs/tags/v1${S}Merge pull request #1`,
+    '|\\  ',
+    `| * ${S}ccc3333${S}80${S}${S}fix: 修正`,
+  ].join('\n')
+  const rows = parseLog(out, new Set(['aaa1111']), new Set(['ccc3333']))
+
+  expect(rows.length).toBe(4)
+  expect(rows[0]?.graph).toBe('●')
+  expect(rows[0]?.refs).toEqual([{ name: 'main', where: 'local' }])
+  expect(rows[0]?.mark).toBe('local')
+  expect(rows[0]?.time).toBe(100_000)
+  expect(rows[1]?.refs).toEqual([{ name: 'main', where: 'github' }, { name: 'v1', where: 'tag' }])
+  expect(rows[2]?.hash).toBe(null)
+  expect(rows[3]?.mark).toBe('incoming')
+  expect(rows[3]?.subject).toBe('fix: 修正')
+})
+
+const PANE = {
+  plugin: 'git-panel',
+  component: 'Pane',
+  requestId: 'git-panel',
+  props: {
+    title: 'ソースコントロール',
+    isFocused: false,
+    bodyColumns: 50,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 30 },
+    view: {},
+  },
+} as const
+
+test('status line with ahead/behind and files is parsed', () => {
+  const s = parseStatus(
+    '## main...origin/main [ahead 2, behind 3]\n M src/a.ts\n?? new.txt\nR  old.md -> new.md\n',
+    1000,
+  )
+  expect(s.branch).toBe('main')
+  expect(s.upstream).toBe('origin/main')
+  expect(s.ahead).toBe(2)
+  expect(s.behind).toBe(3)
+  expect(s.files.length).toBe(3)
+  expect(s.files[2]?.path).toBe('new.md')
+})
+
+test('branch without upstream and first commit are parsed', () => {
+  expect(parseStatus('## feature\n', 0).upstream).toBe(null)
+  expect(parseStatus('## No commits yet on main\n', 0).branch).toBe('main')
+})
+
+test('pane shows uncommitted, pull and push counts with buttons', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') {
+      return {
+        value: {
+          value: { shape: 'status-2', value: {
+            isRepo: true,
+            path: '/repo',
+            reason: '',
+            branch: 'main',
+            upstream: 'origin/main',
+            ahead: 1,
+            behind: 2,
+            files: [{ code: ' M', path: 'a.ts' }],
+            checkedAt: 0,
+            fetchedAt: 0,
+          } },
+          version: 1,
+        },
+      }
+    }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /未コミットの変更: 1件/ }))).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: /pullしていないコミット: 2件/ }))).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: /pushしていないコミット: 1件/ }))).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'commit' }))).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'push' }))).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'pull' }))).toBeTruthy()
+    expect((await ui.find({ type: 'Input', key: 'message' }))).toBeTruthy()
+    await ui.unmount()
+  }
+})
+
+test('time since the remote check reads naturally', () => {
+  expect(ago(0, 30_000)).toBe('たった今')
+  expect(ago(0, 3 * 60_000)).toBe('3分前')
+  expect(ago(0, 125 * 60_000)).toBe('2時間前')
+})
+
+test('a not-a-repo result for another folder shows "checking", not the warning', async ($, on) => {
+  on('session.cwd', () => ({ value: '/project' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') {
+      return {
+        value: {
+          value: { shape: 'status-2', value: {
+            isRepo: false, path: '/elsewhere', reason: 'not a git repository',
+            branch: '', upstream: null, ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: null,
+          } },
+          version: 1,
+        },
+      }
+    }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /確認中/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /管理されていません/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('before the first check the pane says "checking"', async ($, on) => {
+  on('session.cwd', () => ({ value: '/project' }))
+  on('state.get', () => ({ value: { value: undefined, version: 0 } }))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /確認中/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+for (const [draft, isReady] of [['', false], ['feat: 追加', true]] as const) {
+  test(`commit button is ${isReady ? 'ready' : 'grey'} when the message is "${draft}"`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 0, behind: 0, files: [{ code: ' M', path: 'a.ts' }], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      if (e.key === 'draft') return { value: { value: draft, version: 1 } }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    const hint = await ui.find({ type: 'Text', text: /メッセージを入力するとコミットできます/ })
+    const ready = await ui.find({ type: 'Button', text: /すべてコミット/ })
+    expect(Boolean(ready)).toBe(isReady)
+    expect(Boolean(hint)).toBe(!isReady)
+    await ui.unmount()
+  })
+}
+
+for (const target of ['a.ts', '*'] as const) {
+  test(`discard asks first (${target})`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 0, behind: 0, files: [{ code: ' M', path: 'a.ts' }, { code: '??', path: 'b.ts' }],
+          checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      if (e.key === 'confirmDiscard') return { value: { value: target, version: 1 } }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    expect(await ui.find({ type: 'Button', key: 'discard:a.ts' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'discard-all' })).toBeTruthy()
+    const question = target === '*' ? /2件の変更をすべて破棄しますか/ : /この変更を破棄しますか/
+    expect(await ui.find({ type: 'Text', text: question })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: `discard-yes:${target}` })).toBeTruthy()
+    await ui.unmount()
+  })
+}
+
+test('pane lists the recent commits with their marks', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 1, behind: 0, files: [], checkedAt: 3 * 60_000, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    if (e.key === 'log') {
+      return { value: { value: { shape: 'log-2', value: [
+        { graph: '●', hash: 'aaa1111', subject: 'feat: 新機能', refs: [{ name: 'main', where: 'local' }], time: 0, mark: 'local' },
+      ] }, version: 1 } }
+    }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /履歴/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /feat: 新機能/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /^↑$/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /3分前/ })).toBeTruthy()
+    // 「main」の横に、このMacの印が付く（Desktop は同じ大きさの SVG、ターミナルは1文字）
+    expect(await ui.find({ type: 'Text', text: /^main$/ })).toBeTruthy()
+    if (surface === 'desktop') {
+      expect((await ui.find({ type: 'Svg' }))?.props).toMatchObject({ alt: 'このMac', width: 14, height: 14 })
+    } else {
+      expect(await ui.find({ type: 'Text', text: /^⌂$/ })).toBeTruthy()
+    }
+    await ui.unmount()
+  }
+})
+
+test('switching branches from the picker also checks GitHub', async ($, on) => {
+  const ran: string[] = []
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    ran.push(e.argv.slice(1).join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('state.get', (_, e, next) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    if (e.key === 'branches') {
+      return { value: { value: { shape: 'branches-2', value: [
+        { name: 'main', remote: null },
+        { name: 'feature/a', remote: null },
+      ] }, version: 1 } }
+    }
+    return next(e)
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.select({ key: 'branch', value: 'feature/a' })
+  const switched = ran.indexOf('switch feature/a')
+  expect(switched).toBeGreaterThan(-1)
+  expect(ran.indexOf('fetch --prune --quiet', switched)).toBeGreaterThan(switched)
+  await ui.unmount()
+})
+
+test('a pull request reply splits into a title and a body', () => {
+  expect(splitPrText('feat: PRボタンを追加\n\n## 概要\n説明')).toEqual({ title: 'feat: PRボタンを追加', body: '## 概要\n説明' })
+  expect(splitPrText('```\n# タイトル: 修正\n\n本文\n```')).toEqual({ title: '修正', body: '本文' })
+})
+
+// PR のボタンとリンクの出し分け。GitHub のリポジトリで main 以外にいて、PR がまだないときだけボタンを出す
+const prCases = [
+  { name: 'a branch without a PR shows the create button', branch: 'feature/a', url: null, isButton: true, isLink: false },
+  { name: 'a branch with a PR shows the link instead', branch: 'feature/a', url: 'https://github.com/o/r/pull/1', isButton: false, isLink: true },
+  { name: 'main shows neither', branch: 'main', url: null, isButton: false, isLink: false },
+] as const
+
+for (const c of prCases) {
+  test(c.name, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: c.branch, upstream: `origin/${c.branch}`,
+          ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      if (e.key === 'web') return { value: { value: { path: '/repo', url: 'https://github.com/o/r' }, version: 1 } }
+      if (e.key === 'pr' && c.branch !== 'main') {
+        return { value: { value: { path: '/repo', branch: c.branch, url: c.url }, version: 1 } }
+      }
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...PANE, surface })
+      expect(Boolean(await ui.find({ type: 'Button', key: 'pr' }))).toBe(c.isButton)
+      expect(Boolean(await ui.find({ type: 'Link', text: /PRを開く/ }))).toBe(c.isLink)
+      // ブランチの削除ボタンも main 以外のときだけ出す
+      expect(Boolean(await ui.find({ type: 'Button', key: 'delete-branch' }))).toBe(c.branch !== 'main')
+      await ui.unmount()
+    }
+  })
+}
+
+const prPress = [
+  { name: 'the PR button writes with Claude and creates it on GitHub', ahead: 0, isCreated: true },
+  { name: 'the PR button asks to push first', ahead: 1, isCreated: false },
+] as const
+
+for (const c of prPress) {
+  test(c.name, async ($, on) => {
+    const ran: string[][] = []
+    // PR の有無は「まだない」と確認済みの状態から始める。パネルが書き込んだあとは、その値を読む
+    let isPrWritten = false
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('process.run', (_, e) => {
+      ran.push([...e.argv])
+      const args = e.argv.join(' ')
+      if (args.startsWith('git log --format=- %s')) return { value: { exitCode: 0, stdout: '- feat: a\n', stderr: '' } }
+      if (args.startsWith('gh pr create')) return { value: { exitCode: 0, stdout: 'https://github.com/o/r/pull/7\n', stderr: '' } }
+      return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    })
+    on('model.complete', () => ({
+      value: { isAnswered: true, text: 'feat: Aを追加\n\n## 概要\nAを足す', usage: { input_tokens: 1, output_tokens: 1 } },
+    }))
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'feature/a', upstream: 'origin/feature/a',
+          ahead: c.ahead, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      if (e.key === 'web') return { value: { value: { path: '/repo', url: 'https://github.com/o/r' }, version: 1 } }
+      if (e.key === 'pr' && !isPrWritten) {
+        return { value: { value: { path: '/repo', branch: 'feature/a', url: null }, version: 0 } }
+      }
+      return next(e)
+    })
+    on('state.set', (_, e, next) => {
+      if (e.key === 'pr') isPrWritten = true
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'pr' })
+    const create = ran.find(argv => argv[0] === 'gh' && argv[1] === 'pr' && argv[2] === 'create')
+    expect(Boolean(create)).toBe(c.isCreated)
+    if (create) {
+      expect(create.slice(3)).toEqual(['--base', 'main', '--head', 'feature/a', '--title', 'feat: Aを追加', '--body', '## 概要\nAを足す'])
+      expect(await ui.find({ type: 'Link', text: /PRを開く/ })).toBeTruthy()
+    } else {
+      expect(await ui.find({ type: 'Text', text: /先に「↑ Push」/ })).toBeTruthy()
+    }
+    await ui.unmount()
+  })
+}
+
+// ブランチの削除。確認のあと、main に取り込み済みで未コミットの変更がないときだけ消す
+const deleteCases = [
+  { name: 'a merged branch is deleted after the confirmation', isMerged: true, files: [], isDeleted: true, says: /削除し、main に切り替えました/ },
+  { name: 'a branch with changes not in main is kept', isMerged: false, files: [], isDeleted: false, says: /取り込まれていない変更があるため/ },
+  { name: 'uncommitted changes stop the deletion', isMerged: true, files: [{ code: ' M', path: 'a.ts' }], isDeleted: false, says: /未コミットの変更があります/ },
+] as const
+
+for (const c of deleteCases) {
+  test(c.name, async ($, on) => {
+    const ran: string[] = []
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    // 完了メッセージを数秒後に消すタイマー
+    on('clock.after', () => ({ value: undefined }))
+    on('process.run', (_, e) => {
+      const args = e.argv.join(' ')
+      ran.push(args)
+      if (args.startsWith('git merge-base --is-ancestor')) {
+        return { value: { exitCode: c.isMerged ? 0 : 1, stdout: '', stderr: '' } }
+      }
+      // 削除のあとの確認では main にいる
+      if (args.startsWith('git status')) return { value: { exitCode: 0, stdout: '## main...origin/main\n', stderr: '' } }
+      return { value: { exitCode: 0, stdout: '', stderr: '' } }
+    })
+    // 最初は feature/a にいる状態から始める。パネルが書き込んだあとは、その値を読む
+    let isStatusWritten = false
+    const said: string[] = []
+    on('state.set', (_, e, next) => {
+      if (e.key === 'status') isStatusWritten = true
+      if (e.key === 'message' && e.value) said.push((e.value as { text: string }).text)
+      return next(e)
+    })
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status' && !isStatusWritten) {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'feature/a', upstream: 'origin/feature/a',
+          ahead: 0, behind: 0, files: c.files, checkedAt: 0, fetchedAt: 0,
+        } }, version: 0 } }
+      }
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'delete-branch' })
+    expect(await ui.find({ type: 'Text', text: /このMacから削除して、main に切り替えますか/ })).toBeTruthy()
+    // 確認の段階では、まだ何も消さない
+    expect(ran.some(args => args.startsWith('git branch -D'))).toBe(false)
+    await ui.press({ key: 'delete-branch-yes' })
+    expect(ran.includes('git branch -D feature/a')).toBe(c.isDeleted)
+    if (c.isDeleted) expect(ran.indexOf('git switch main')).toBeLessThan(ran.indexOf('git branch -D feature/a'))
+    // 完了メッセージは数秒で消えるので、表示した文を書き込みの記録から確かめる
+    expect(said.some(text => c.says.test(text))).toBe(true)
+    await ui.unmount()
+  })
+}
+
+test('cancel leaves the branch alone', async ($, on) => {
+  const ran: string[] = []
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('process.run', (_, e) => {
+    ran.push(e.argv.join(' '))
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('state.get', (_, e, next) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'feature/a', upstream: 'origin/feature/a',
+        ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    return next(e)
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'delete-branch' })
+  await ui.press({ key: 'delete-branch-no' })
+  expect(await ui.find({ type: 'Button', key: 'delete-branch' })).toBeTruthy()
+  expect(ran.some(args => args.startsWith('git branch') || args.startsWith('git switch'))).toBe(false)
+  await ui.unmount()
+})
