@@ -209,6 +209,8 @@ function kindOf(code: string): string {
 }
 
 let lastFetch = 0
+// GitHub への確認に失敗したときのメッセージの書き出し
+const FETCH_FAILED = 'リモートの確認に失敗'
 
 // 完了メッセージは数秒で消す。エラーは次の操作まで残す
 async function say($: Dollar, kind: GitMessage['kind'], text: string) {
@@ -292,8 +294,11 @@ async function refresh($: Dollar, withFetch: boolean) {
       const fetched = await git($, ['fetch', '--prune', '--quiet'], 60_000)
       if (fetched.exitCode === 0) {
         fetchedAt = now
+        // つながったら、前回の「確認に失敗」は古い情報なので消す（ほかのエラーは残す）
+        await update($, message, held =>
+          held?.kind === 'error' && held.text.startsWith(FETCH_FAILED) ? null : held)
       } else {
-        await say($, 'error', `リモートの確認に失敗: ${firstLine(fetched.stderr)}`)
+        await say($, 'error', `${FETCH_FAILED}: ${firstLine(fetched.stderr)}`)
       }
     }
 

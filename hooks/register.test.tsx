@@ -418,6 +418,36 @@ test('switching branches from the picker also checks GitHub', async ($, on) => {
   await ui.unmount()
 })
 
+test('a failed GitHub check message clears once the check succeeds', async ($, on) => {
+  let isOnline = false
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    if (e.argv[1] === 'fetch' && !isOnline) {
+      return { value: { exitCode: 128, stdout: '', stderr: 'fatal: Could not resolve host: github.com' } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  on('state.get', (_, e, next) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    return next(e)
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /リモートの確認に失敗/ })).toBeTruthy()
+
+  isOnline = true
+  await ui.press({ key: 'refresh' })
+  expect(await ui.find({ type: 'Text', text: /リモートの確認に失敗/ })).toBeFalsy()
+  await ui.unmount()
+})
+
 test('a pull request reply splits into a title and a body', () => {
   expect(splitPrText('feat: PRボタンを追加\n\n## 概要\n説明')).toEqual({ title: 'feat: PRボタンを追加', body: '## 概要\n説明' })
   expect(splitPrText('```\n# タイトル: 修正\n\n本文\n```')).toEqual({ title: '修正', body: '本文' })
