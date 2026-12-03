@@ -112,8 +112,8 @@ const ICON_COLOR = '#8a8a86'
 const svgIcon = (paths: string[]) =>
   `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="${ICON_COLOR}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${paths.map(d => `<path d="${d}"/>`).join('')}</svg>`
 export const ICONS = {
-  mac: {
-    alt: 'このMac',
+  local: {
+    alt: 'ローカル',
     // SVG を描けない画面（ターミナル）で代わりに出す文字
     glyph: '⌂',
     // 雲と同じ広さ（横 2〜22・縦 5〜19）に描いて、見た目の大きさをそろえる
@@ -134,8 +134,8 @@ export type IconName = keyof typeof ICONS
 
 // 名札ごとの文字色と、名前の後ろに付けるアイコン（タグだけは前に付ける）
 export const REF_STYLE = {
-  both: { color: 'suggestion', icons: ['mac', 'github'] },
-  local: { color: 'suggestion', icons: ['mac'] },
+  both: { color: 'suggestion', icons: ['local', 'github'] },
+  local: { color: 'suggestion', icons: ['local'] },
   github: { color: 'merged', icons: ['github'] },
   tag: { color: undefined, icons: ['tag'] },
 } as const satisfies Record<RefTag['where'], { color: string | undefined; icons: readonly IconName[] }>
@@ -477,7 +477,7 @@ async function pull($: Dollar) {
   await act($, 'pull', [['pull', '--ff-only']], 'pullしました')
 }
 
-// 今いるブランチをこのMacから削除する（GitHub 側には残す）。
+// 今いるブランチをローカルから削除する（GitHub 側には残す）。
 // 今いるブランチは消せないので main に切り替えてから消す。
 // main に取り込まれていない変更があるときは、作業を失わないよう消さずに止める
 async function deleteBranch($: Dollar, name: string) {
@@ -502,7 +502,7 @@ async function deleteBranch($: Dollar, name: string) {
     $,
     'ブランチの削除',
     [['switch', BASE_BRANCH], ['branch', '-D', name]],
-    `「${name}」をこのMacから削除し、${BASE_BRANCH} に切り替えました`,
+    `「${name}」をローカルから削除し、${BASE_BRANCH} に切り替えました`,
     true,
   )
 }
@@ -866,7 +866,7 @@ export const register: Register = on => {
           {s.branch !== BASE_BRANCH && deleting === s.branch && (
             <Box flexDirection="column" gap="xs">
               <Text color="warning">
-                「{s.branch}」をこのMacから削除して、{BASE_BRANCH} に切り替えますか？（GitHub 側には残ります）
+                「{s.branch}」をローカルから削除して、{BASE_BRANCH} に切り替えますか？（GitHub 側には残ります）
               </Text>
               <Box flexDirection="row" gap="sm" flexWrap="wrap">
                 <Button key="delete-branch-yes" label="削除する" onPress={() => deleteBranch($, s.branch)} />
@@ -999,7 +999,7 @@ export const register: Register = on => {
           </Box>
           {history.some(row => row.mark || row.refs.length > 0) && (
             <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap">
-              <Box flexDirection="row" gap="xs" alignItems="center">{icon('mac')}<Text dimColor>このMac</Text></Box>
+              <Box flexDirection="row" gap="xs" alignItems="center">{icon('local')}<Text dimColor>ローカル</Text></Box>
               <Box flexDirection="row" gap="xs" alignItems="center">{icon('github')}<Text dimColor>GitHub</Text></Box>
               {history.some(row => row.mark) && <Text dimColor>↑ まだpushしていない　↓ まだpullしていない</Text>}
             </Box>

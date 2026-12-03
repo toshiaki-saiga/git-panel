@@ -375,10 +375,10 @@ test('pane lists the recent commits with their marks', async ($, on) => {
     expect(await ui.find({ type: 'Text', text: /feat: 新機能/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /^↑$/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /3分前/ })).toBeTruthy()
-    // 「main」の横に、このMacの印が付く（Desktop は同じ大きさの SVG、ターミナルは1文字）
+    // 「main」の横に、ローカルの印が付く（Desktop は同じ大きさの SVG、ターミナルは1文字）
     expect(await ui.find({ type: 'Text', text: /^main$/ })).toBeTruthy()
     if (surface === 'desktop') {
-      expect((await ui.find({ type: 'Svg' }))?.props).toMatchObject({ alt: 'このMac', width: 14, height: 14 })
+      expect((await ui.find({ type: 'Svg' }))?.props).toMatchObject({ alt: 'ローカル', width: 14, height: 14 })
     } else {
       expect(await ui.find({ type: 'Text', text: /^⌂$/ })).toBeTruthy()
     }
@@ -595,7 +595,7 @@ for (const c of deleteCases) {
 
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
     await ui.press({ key: 'delete-branch' })
-    expect(await ui.find({ type: 'Text', text: /このMacから削除して、main に切り替えますか/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /ローカルから削除して、main に切り替えますか/ })).toBeTruthy()
     // 確認の段階では、まだ何も消さない
     expect(ran.some(args => args.startsWith('git branch -D'))).toBe(false)
     await ui.press({ key: 'delete-branch-yes' })
