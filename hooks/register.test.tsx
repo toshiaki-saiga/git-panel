@@ -428,23 +428,32 @@ test('a failed GitHub check message clears once the check succeeds', async ($, o
     }
     return { value: { exitCode: 0, stdout: '', stderr: '' } }
   })
+  // 最初の状態から始め、パネルが書き込んだあとはその値を読む
+  let isStatusWritten = false
   on('state.get', (_, e, next) => {
-    if (e.key === 'status') {
+    if (e.key === 'status' && !isStatusWritten) {
       return { value: { value: { shape: 'status-2', value: {
         isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
         ahead: 0, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
-      } }, version: 1 } }
+      } }, version: 0 } }
     }
+    return next(e)
+  })
+  // 表示中のメッセージを、書き込みの記録から追う
+  let shown: { text: string } | null = null
+  on('state.set', (_, e, next) => {
+    if (e.key === 'status') isStatusWritten = true
+    if (e.key === 'message') shown = (e.value as { text: string } | null) ?? null
     return next(e)
   })
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'refresh' })
-  expect(await ui.find({ type: 'Text', text: /リモートの確認に失敗/ })).toBeTruthy()
+  expect(shown?.text).toMatch(/リモートの確認に失敗/)
 
   isOnline = true
   await ui.press({ key: 'refresh' })
-  expect(await ui.find({ type: 'Text', text: /リモートの確認に失敗/ })).toBeFalsy()
+  expect(shown).toBe(null)
   await ui.unmount()
 })
 
