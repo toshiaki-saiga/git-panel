@@ -7,6 +7,7 @@ Cursor のソースコントロール画面のように、コミット・pull・
 
 - **状態の表示**：未コミットの変更、pull していないコミット、push していないコミットの件数
 - **コミット**：メッセージ欄の右の「✨」（ターミナルでは「✨ 作成」ボタン）で、Claude が変更内容を読んでコミットメッセージを作成（「feat:」「fix:」などの種類つき）
+- **ファイルを選んでコミット**：ファイルの「＋」で「コミットに含める」側に移し（ステージ）、「−」で外す。選んだファイルがあるときはその分だけ、なければすべてをコミットする
 - **pull / push / 更新**：ボタン1つで実行。GitHub の確認は5分おきに自動で行う
 - **プルリクエストの作成**：main 以外のブランチで「⇄ PRを作成」を押すと、Claude が main との違いを読んでタイトルと説明を書き、そのまま GitHub に作成（GitHub CLI `gh` を使用。先に push が必要）
 - **ブランチの削除**：main 以外のブランチにいるとき「✕ このブランチを削除」で、確認のあと main に切り替えて、ローカルから削除（GitHub 側には残る。main に取り込まれていない変更があるときは削除しない）
@@ -105,3 +106,7 @@ claude plugin marketplace remove local-mods-git
 | `types/index.d.ts` | パネルが保存する値の型 |
 | `.claude-plugin/plugin.json` | mod の名前とバージョン |
 | `.claude-plugin/marketplace.json` | 導入手順 3・4 で使う登録情報 |
+
+## 参考にしたもの
+
+- ファイルを選んでコミットする機能は、[bradtraversy/traversy-claude-mods](https://github.com/bradtraversy/traversy-claude-mods) の source-control（MIT ライセンス）を参考にしました。

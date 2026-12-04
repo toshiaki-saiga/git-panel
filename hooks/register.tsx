@@ -202,10 +202,37 @@ export function timeline(rows: LogRow[]): LogRow[] {
   return out
 }
 
-function kindOf(code: string): string {
-  const letter = code.trim()[0] ?? 'M'
+// 競合（同じ場所が別々に直されてぶつかった状態）を表す2文字
+const CONFLICT_CODES = ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']
 
-  return KIND[letter] ?? '変更'
+export function isConflict(code: string): boolean {
+  return CONFLICT_CODES.includes(code)
+}
+
+// 変更の一覧を「コミットに含める（ステージ済み）」と「まだ含めない」に分ける。
+// git status の2文字のうち、1文字目が含めた分、2文字目がまだ含めていない分を表す。
+// 一部だけ含めたファイル（例: MM）は両方に出る。競合は「まだ含めない」側に出す
+export function splitChanges(files: FileChange[]): { staged: FileChange[]; unstaged: FileChange[] } {
+  const staged = files.filter(f => !isConflict(f.code) && f.code[0] !== ' ' && f.code[0] !== '?')
+  const unstaged = files.filter(f => isConflict(f.code) || f.code === '??' || f.code[1] !== ' ')
+
+  return { staged, unstaged }
+}
+
+// その一覧の中での種類（変更・新規など）
+export function kindOf(code: string, side: 'staged' | 'unstaged'): string {
+  if (isConflict(code)) return '競合'
+  if (code === '??') return '新規'
+  const letter = side === 'staged' ? code[0] : code[1]
+
+  return KIND[letter ?? 'M'] ?? '変更'
+}
+
+// 種類の文字色
+function kindColor(kind: string): string {
+  if (kind === '削除' || kind === '競合') return 'error'
+  if (kind === '新規' || kind === '追加') return 'success'
+  return 'warning'
 }
 
 let lastFetch = 0
@@ -394,14 +421,42 @@ async function act($: Dollar, label: string, steps: string[][], done: string, fe
   }
 }
 
+// コミットに含めたファイルが1つでもあればその分だけ、なければすべてをコミットする
 async function commit($: Dollar) {
   const text = (await read($, draft)).trim()
   if (!text) {
     await say($, 'error', 'コミットメッセージを入力するか「✨」を押してください')
     return
   }
-  await act($, 'コミット', [['add', '-A'], ['commit', '-m', text]], 'コミットしました')
+  const files = (await read($, status))?.files ?? []
+  const picked = splitChanges(files).staged.length
+  const steps = picked > 0 ? [['commit', '-m', text]] : [['add', '-A'], ['commit', '-m', text]]
+  await act($, 'コミット', steps, picked > 0 ? `選んだ${picked}件をコミットしました` : 'コミットしました')
   if ((await read($, message))?.kind === 'ok') await update($, draft, () => '')
+}
+
+// まだ一度もコミットしていないリポジトリか（含めたファイルを外す方法が変わる）
+async function hasHead($: Dollar): Promise<boolean> {
+  return (await git($, ['rev-parse', '--verify', '--quiet', 'HEAD'])).exitCode === 0
+}
+
+// ファイルをコミットに含める。target が ALL ならすべて
+async function stage($: Dollar, target: string) {
+  const args = target === ALL ? ['add', '-A'] : ['add', '--', target]
+  const done = target === ALL ? 'すべての変更をコミットに含めました' : `「${target}」をコミットに含めました`
+  await act($, 'コミットに含める', [args], done)
+}
+
+// コミットに含めたファイルを外す（変更そのものは残る）。target が ALL ならすべて
+async function unstage($: Dollar, target: string) {
+  const head = await hasHead($)
+  const file = (await read($, status))?.files.find(f => f.path === target)
+  const paths = target === ALL ? ['.'] : [...(file?.from ? [file.from] : []), target]
+  const args = head
+    ? target === ALL ? ['reset', '-q'] : ['restore', '--staged', '--', ...paths]
+    : ['rm', '--cached', '-r', '-q', '--', ...paths]
+  const done = target === ALL ? 'すべてをコミットから外しました' : `「${target}」をコミットから外しました`
+  await act($, 'コミットから外す', [args], done)
 }
 
 // 差分を Claude に渡してコミットメッセージを考えてもらう。入力済みの文はヒントとして渡す
@@ -411,10 +466,12 @@ async function generate($: Dollar, hint: string) {
   await update($, message, () => null)
 
   try {
-    const head = await git($, ['rev-parse', '--verify', 'HEAD'])
-    const diff = await git($, head.exitCode === 0 ? ['diff', 'HEAD'] : ['diff', '--cached'])
     const files = (await read($, status))?.files ?? []
-    const untracked = files.filter(f => f.code === '??').map(f => f.path)
+    // コミットに含めたファイルがあれば、その分だけを読む（コミットされるのはその分だけなので）
+    const isPicked = splitChanges(files).staged.length > 0
+    const head = await hasHead($)
+    const diff = await git($, isPicked || !head ? ['diff', '--cached'] : ['diff', 'HEAD'])
+    const untracked = isPicked ? [] : files.filter(f => f.code === '??').map(f => f.path)
     let body = diff.stdout
     if (body.length > DIFF_LIMIT) body = `${body.slice(0, DIFF_LIMIT)}\n…（長いため以下省略）`
     if (!body.trim() && untracked.length === 0) {
@@ -794,6 +851,7 @@ export const register: Register = on => {
     }
 
     const changed = s.files.length
+    const { staged: picked, unstaged: notPicked } = splitChanges(s.files)
     const canCommit = changed > 0 && text.trim().length > 0
     const isClean = changed === 0 && s.behind === 0 && s.ahead === 0
     const checked = s.fetchedAt ? `リモートを確認: ${ago(s.fetchedAt, s.checkedAt)}` : 'リモート未確認'
@@ -818,6 +876,48 @@ export const register: Register = on => {
         <Button key={`discard-no:${target}`} label="キャンセル" dimColor onPress={() => update($, confirmDiscard, () => null)} />
       </Box>
     )
+
+    // 「コミットに含める」「まだ含めない」の見出し。右端のボタンでその一覧をまとめて動かす
+    const groupHeader = (side: 'staged' | 'unstaged', title: string, label: string, onPress: () => unknown) => (
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+        <Text dimColor weight="semibold">{title}</Text>
+        <Button key={`${side}-all`} label={label} plain dimColor onPress={onPress} />
+      </Box>
+    )
+
+    // ファイルの行。一部だけ含めたファイルは両方の一覧に出るので、破棄の確認は「まだ含めない」側にだけ出す
+    const fileRows = (files: FileChange[], side: 'staged' | 'unstaged') => {
+      const rows = files.slice(0, room).map(file => {
+        const kind = kindOf(file.code, side)
+        const isAskingHere = asking === file.path && (side === 'unstaged' || !notPicked.includes(file))
+        return (
+          <Box key={`${side}:${file.path}`} flexDirection="column" gap="xs">
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
+              <Box flexDirection="row" gap="sm" flexShrink={1}>
+                <Text color={kindColor(kind)}>{kind.padEnd(4, '　')}</Text>
+                <Text wrap="truncate-middle">{file.path}</Text>
+              </Box>
+              <Box flexDirection="row" gap="xs" flexShrink={0}>
+                {side === 'staged' ? (
+                  <Button key={`unstage:${file.path}`} label="−" plain dimColor onPress={() => unstage($, file.path)} />
+                ) : (
+                  <Button key={`stage:${file.path}`} label="＋" plain dimColor onPress={() => stage($, file.path)} />
+                )}
+                <Button
+                  key={`${side === 'staged' ? 'discard-staged' : 'discard'}:${file.path}`}
+                  label="↺"
+                  plain
+                  dimColor
+                  onPress={() => update($, confirmDiscard, () => file.path)}
+                />
+              </Box>
+            </Box>
+            {isAskingHere && confirmRow(file.path)}
+          </Box>
+        )
+      })
+      return [...rows, ...(files.length > room ? [<Text key={`${side}-more`} dimColor>…ほか {files.length - room}件</Text>] : [])]
+    }
 
     return shell(
       <Box flexDirection="column" gap="lg">
@@ -898,7 +998,12 @@ export const register: Register = on => {
               <Button key="generate" label="✨ 作成" onPress={() => generate($, text)} />
             )}
             {canCommit ? (
-              <Button key="commit" variant="primary" label={`✓ すべてコミット (${changed})`} onPress={() => commit($)} />
+              <Button
+                key="commit"
+                variant="primary"
+                label={picked.length > 0 ? `✓ 選んだ分をコミット (${picked.length})` : `✓ すべてコミット (${changed})`}
+                onPress={() => commit($)}
+              />
             ) : (
               // ボタンに「押せない」設定がないため、灰色にして押しても何もしない
               <Button key="commit" label="✓ コミット" dimColor onPress={() => undefined} />
@@ -934,28 +1039,26 @@ export const register: Register = on => {
           </Box>
           {asking === ALL && confirmRow(ALL)}
           {changed === 0 && <Text dimColor>変更はありません</Text>}
-          {s.files.slice(0, room).map(file => (
-            <Box key={`file:${file.path}`} flexDirection="column" gap="xs">
-              <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
-                <Box flexDirection="row" gap="sm" flexShrink={1}>
-                  <Text color={file.code.includes('D') ? 'error' : file.code === '??' ? 'success' : 'warning'}>
-                    {kindOf(file.code).padEnd(4, '　')}
-                  </Text>
-                  <Text wrap="truncate-middle">{file.path}</Text>
-                </Box>
-                <Button
-                  key={`discard:${file.path}`}
-                  label="↺"
-                  plain
-                  dimColor
-                  onPress={() => update($, confirmDiscard, () => file.path)}
-                />
-              </Box>
-              {asking === file.path && confirmRow(file.path)}
+          {picked.length > 0 && (
+            <Box flexDirection="column" gap="xs">
+              {groupHeader('staged', `コミットに含める (${picked.length})`, '−', () => unstage($, ALL))}
+              {fileRows(picked, 'staged')}
             </Box>
-          ))}
-          {changed > room && <Text dimColor>…ほか {changed - room}件</Text>}
-          {changed > 0 && <Text dimColor size="footnote">↺ を押すと変更を破棄できます（確認あり・元に戻せます）</Text>}
+          )}
+          {notPicked.length > 0 && (
+            <Box flexDirection="column" gap="xs">
+              {/* 何も選んでいないときは見出しを出さず、今までどおりの1つの一覧に見せる */}
+              {picked.length > 0 && groupHeader('unstaged', `まだ含めない (${notPicked.length})`, '＋', () => stage($, ALL))}
+              {fileRows(notPicked, 'unstaged')}
+            </Box>
+          )}
+          {changed > 0 && (
+            <Text dimColor size="footnote">
+              {picked.length > 0
+                ? '「✓ 選んだ分をコミット」で、上の「コミットに含める」ファイルだけを保存します。＋ で含める・− で外す・↺ で変更を破棄（確認あり・元に戻せます）'
+                : '＋ を押したファイルだけをコミットできます（押さなければすべて）。↺ で変更を破棄（確認あり・元に戻せます）'}
+            </Text>
+          )}
         </Box>
 
         <Box flexDirection="column" gap="sm">

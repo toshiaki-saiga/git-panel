@@ -1,7 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ago, contextBar, parseBranches, parseLog, parseStatus, refTags, splitPrText, timeline, toWebUrl } from './register'
+import { ago, contextBar, kindOf, parseBranches, parseLog, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
 import type { RefTag } from '../types'
+
+// Claude の返事に付く使用量（中身はテストに関係ない）
+const MODEL_USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 
 test('history rows are joined by a vertical line like a timeline', () => {
   const commit = (graph: string, hash: string) =>
@@ -652,3 +655,162 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 }
+
+// ── ファイルごとに選んでコミット（ステージ） ──
+
+test('changes split into "included" and "not yet" by the two status letters', () => {
+  const files = [
+    { code: 'M ', path: 'staged.ts' },
+    { code: ' M', path: 'edited.ts' },
+    { code: 'MM', path: 'both.ts' },
+    { code: '??', path: 'new.ts' },
+    { code: 'A ', path: 'added.ts' },
+    { code: 'R ', path: 'renamed.md', from: 'old.md' },
+    { code: 'UU', path: 'conflict.ts' },
+  ]
+  const { staged, unstaged } = splitChanges(files)
+  expect(staged.map(f => f.path)).toEqual(['staged.ts', 'both.ts', 'added.ts', 'renamed.md'])
+  expect(unstaged.map(f => f.path)).toEqual(['edited.ts', 'both.ts', 'new.ts', 'conflict.ts'])
+  expect(kindOf('A ', 'staged')).toBe('追加')
+  expect(kindOf('R ', 'staged')).toBe('名前変更')
+  expect(kindOf('??', 'unstaged')).toBe('新規')
+  expect(kindOf(' D', 'unstaged')).toBe('削除')
+  expect(kindOf('UU', 'unstaged')).toBe('競合')
+})
+
+const repoWith = (files: { code: string; path: string; from?: string }[]) => ({
+  value: { value: { shape: 'status-2', value: {
+    isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+    ahead: 0, behind: 0, files, checkedAt: 0, fetchedAt: 0,
+  } }, version: 1 },
+})
+const ranWith = (exitCode: number, stdout = '') =>
+  ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+
+test('with nothing included, the list looks as before and offers ＋ per file', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') return repoWith([{ code: ' M', path: 'a.ts' }, { code: '??', path: 'b.ts' }])
+    if (e.key === 'draft') return { value: { value: 'feat: 追加', version: 1 } }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Button', key: 'stage:a.ts' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'stage:b.ts' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /コミットに含める \(/ })).toBe(undefined)
+    expect(await ui.find({ type: 'Text', text: /まだ含めない/ })).toBe(undefined)
+    expect(await ui.find({ type: 'Button', text: /すべてコミット \(2\)/ })).toBeTruthy()
+    await ui.unmount()
+  }
+})
+
+test('with a file included, the list splits in two and the commit button says so', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') return repoWith([{ code: 'M ', path: 'a.ts' }, { code: '??', path: 'b.ts' }])
+    if (e.key === 'draft') return { value: { value: 'feat: 追加', version: 1 } }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /コミットに含める \(1\)/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /まだ含めない \(1\)/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'unstage:a.ts' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'stage:b.ts' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'staged-all' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'unstaged-all' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', text: /選んだ分をコミット \(1\)/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('a file partly included shows in both lists, with the discard question once', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') return repoWith([{ code: 'MM', path: 'a.ts' }])
+    if (e.key === 'confirmDiscard') return { value: { value: 'a.ts', version: 1 } }
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Button', key: 'unstage:a.ts' })).toBeTruthy()
+  expect(await ui.find({ type: 'Button', key: 'stage:a.ts' })).toBeTruthy()
+  expect((await ui.findAll({ type: 'Button', key: 'discard-yes:a.ts' })).length).toBe(1)
+  await ui.unmount()
+})
+
+const stagePress = [
+  { name: '＋ includes the file', press: 'stage:b.ts', files: [{ code: '??', path: 'b.ts' }], head: true, want: 'add -- b.ts' },
+  { name: '＋ on the header includes everything', press: 'unstaged-all', files: [{ code: 'M ', path: 'a.ts' }, { code: '??', path: 'b.ts' }], head: true, want: 'add -A' },
+  { name: '− takes the file out', press: 'unstage:a.ts', files: [{ code: 'M ', path: 'a.ts' }], head: true, want: 'restore --staged -- a.ts' },
+  { name: '− takes a renamed file out by both names', press: 'unstage:new.md', files: [{ code: 'R ', path: 'new.md', from: 'old.md' }], head: true, want: 'restore --staged -- old.md new.md' },
+  { name: '− on the header takes everything out', press: 'staged-all', files: [{ code: 'M ', path: 'a.ts' }], head: true, want: 'reset -q' },
+  { name: '− before the first commit uses rm --cached', press: 'unstage:a.ts', files: [{ code: 'A ', path: 'a.ts' }], head: false, want: 'rm --cached -r -q -- a.ts' },
+]
+for (const c of stagePress) {
+  test(c.name, async ($, on) => {
+    const ran: string[] = []
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('process.run', (_, e) => {
+      const args = e.argv.slice(1).join(' ')
+      ran.push(args)
+      return ranWith(args === 'rev-parse --verify --quiet HEAD' && !c.head ? 1 : 0)
+    })
+    on('state.get', (_, e, next) => (e.key === 'status' ? repoWith(c.files) : next(e)))
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: c.press })
+    expect(ran).toContain(c.want)
+    await ui.unmount()
+  })
+}
+
+for (const isPicked of [true, false]) {
+  test(`commit ${isPicked ? 'saves only the included files' : 'saves everything when nothing is included'}`, async ($, on) => {
+    const ran: string[] = []
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('process.run', (_, e) => {
+      ran.push(e.argv.slice(1).join(' '))
+      return ranWith(0)
+    })
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status') return repoWith([{ code: isPicked ? 'M ' : ' M', path: 'a.ts' }, { code: '??', path: 'b.ts' }])
+      if (e.key === 'draft') return { value: { value: 'feat: 追加', version: 1 } }
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'commit' })
+    expect(ran).toContain('commit -m feat: 追加')
+    expect(ran.includes('add -A')).toBe(!isPicked)
+    await ui.unmount()
+  })
+}
+
+test('✨ reads only the included changes when some are included', async ($, on) => {
+  const ran: string[] = []
+  let asked = ''
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    ran.push(e.argv.slice(1).join(' '))
+    return ranWith(0, 'diff --git a/a.ts b/a.ts\n+x\n')
+  })
+  on('model.complete', (_, e) => {
+    asked = e.prompt
+    return { value: { isAnswered: true, text: 'feat: 追加', usage: MODEL_USAGE } }
+  })
+  on('state.get', (_, e, next) => (e.key === 'status'
+    ? repoWith([{ code: 'M ', path: 'a.ts' }, { code: '??', path: 'b.ts' }])
+    : next(e)))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'generate' })
+  expect(ran).toContain('diff --cached')
+  expect(ran).not.toContain('diff HEAD')
+  expect(asked).not.toMatch(/b\.ts/)
+  await ui.unmount()
+})
