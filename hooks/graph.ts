@@ -136,12 +136,17 @@ export function rowSvg(commit: GraphCommit, node: GraphNode): string {
       ? `<circle cx="${cx}" cy="${mid}" r="${RADIUS + 1}" fill="none" stroke="${circleColor}" stroke-width="1.5"/><circle cx="${cx}" cy="${mid}" r="${RADIUS - 1.5}" fill="${circleColor}"/>`
       : `<circle cx="${cx}" cy="${mid}" r="${RADIUS}" fill="${circleColor}"/>`
   const width = graphWidth(node)
-  // 白抜きの丸の中に線が通らないよう、丸の部分を切り抜く（id はコミットごとに変える）
+  const lines = `fill="none" stroke-width="1" stroke-linecap="round">${paths.join('')}</g>`
+  const open = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}">`
+  // 塗りつぶしの丸は線の上に重ねるだけ。線が点まで届き、上下の行とすき間なくつながる（以前の文字の線と同じ見え方）
+  if (!node.isHead && commit.parents.length <= 1) return `${open}<g ${lines}${dot}</svg>`
+  // 白抜きの丸（今いる位置・合流）は、中に線が通らないよう丸の部分を切り抜く（id はコミットごとに変える）。
+  // 切り抜きの範囲は図全体に固定する。線の形に合わせる既定の範囲だと、まっすぐな縦線だけの行で幅が0になり、線が消えるため
   const mask = `m${commit.hash.slice(0, 12)}`
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${HEIGHT}" viewBox="0 0 ${width} ${HEIGHT}">` +
-    `<defs><mask id="${mask}"><rect width="${width}" height="${HEIGHT}" fill="#fff"/><circle cx="${cx}" cy="${mid}" r="${RADIUS + 2}" fill="#000"/></mask></defs>` +
-    `<g mask="url(#${mask})" fill="none" stroke-width="1" stroke-linecap="round">${paths.join('')}</g>${dot}</svg>`
+    open +
+    `<defs><mask id="${mask}" maskUnits="userSpaceOnUse" x="0" y="0" width="${width}" height="${HEIGHT}"><rect width="${width}" height="${HEIGHT}" fill="#fff"/><circle cx="${cx}" cy="${mid}" r="${RADIUS + 2}" fill="#000"/></mask></defs>` +
+    `<g mask="url(#${mask})" ${lines}${dot}</svg>`
   )
 }
 

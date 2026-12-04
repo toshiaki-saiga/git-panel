@@ -1,6 +1,6 @@
 {
   "name": "git-panel",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Cursorのソースコントロール風パネル。未コミット変更・未pull/未pushを表示し、コミット・pull・pushをボタンで実行する",
   "types": "./types/index.d.ts"
 }

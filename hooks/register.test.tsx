@@ -944,6 +944,21 @@ test('the lanes follow branches and merges', () => {
   expect(rowSvg({ hash: 'm', parents: ['a', 'b'], isHead: true, isUpstream: false }, nodes[0]!)).toMatch(/^<svg /)
 })
 
+test('lines reach the dots so rows join into one line', () => {
+  const plain = [
+    { hash: 'a', parents: ['b'], isHead: false, isUpstream: false },
+    { hash: 'b', parents: [], isHead: false, isUpstream: false },
+  ]
+  const nodes = layout(plain)
+  // 塗りつぶしの丸の行は切り抜きを使わず、上下の端まで線を引く
+  const svg = rowSvg(plain[0]!, nodes[0]!)
+  expect(svg).not.toMatch(/mask/)
+  expect(svg).toMatch(/V 22/)
+  // 白抜きの丸の行の切り抜きは、図全体の範囲に固定する（線の形に合わせると、縦線だけの行で線が消える）
+  const head = { hash: 'a', parents: ['b'], isHead: true, isUpstream: false }
+  expect(rowSvg(head, layout([head, plain[1]!])[0]!)).toMatch(/maskUnits="userSpaceOnUse" x="0" y="0"/)
+})
+
 test('a commit\'s files are read from name-status, renames with both names', () => {
   expect(parseNameStatus('M\0src/a.ts\0R100\0old.md\0new.md\0A\0b.ts\0'))
     .toEqual([
