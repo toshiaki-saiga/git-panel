@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ago, contextBar, kindOf, parseBranches, parseLog, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
+import { ago, contextBar, diffArgs, diffHunks, diffTitle, kindOf, parseBranches, parseLog, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
 import type { RefTag } from '../types'
 
 // Claude の返事に付く使用量（中身はテストに関係ない）
@@ -814,3 +814,108 @@ test('✨ reads only the included changes when some are included', async ($, on)
   expect(asked).not.toMatch(/b\.ts/)
   await ui.unmount()
 })
+
+test('file-naming commands run at the top of the repository, even from a subfolder', async ($, on) => {
+  const ran: { args: string; cwd: string | undefined }[] = []
+  on('session.cwd', () => ({ value: '/repo/sub' }))
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    const args = e.argv.slice(1).join(' ')
+    ran.push({ args, cwd: e.init?.cwd })
+    return ranWith(0, args === 'rev-parse --show-toplevel' ? '/repo\n' : '')
+  })
+  on('state.get', (_, e, next) => (e.key === 'status'
+    ? { value: { value: { shape: 'status-2', value: {
+      isRepo: true, path: '/repo/sub', reason: '', branch: 'main', upstream: 'origin/main',
+      ahead: 0, behind: 0, files: [{ code: '??', path: 'sub/a.ts' }], checkedAt: 0, fetchedAt: 0,
+    } }, version: 1 } }
+    : next(e)))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'stage:sub/a.ts' })
+  expect(ran.find(r => r.args === 'add -- sub/a.ts')?.cwd).toBe('/repo')
+  await ui.unmount()
+})
+
+// ── 差分（どこを変えたか）の表示 ──
+
+test('each list compares against the right side', () => {
+  expect(diffArgs({ code: 'M ', path: 'a.ts' }, 'staged'))
+    .toEqual(['diff', '--no-color', '--no-ext-diff', '--cached', '-M', '--', 'a.ts'])
+  expect(diffArgs({ code: 'R ', path: 'new.md', from: 'old.md' }, 'staged'))
+    .toEqual(['diff', '--no-color', '--no-ext-diff', '--cached', '-M', '--', 'old.md', 'new.md'])
+  expect(diffArgs({ code: ' M', path: 'a.ts' }, 'unstaged'))
+    .toEqual(['diff', '--no-color', '--no-ext-diff', '--', 'a.ts'])
+  expect(diffArgs({ code: '??', path: 'new.ts' }, 'unstaged'))
+    .toEqual(['diff', '--no-color', '--no-ext-diff', '--no-index', '--', '/dev/null', 'new.ts'])
+  expect(diffTitle({ code: ' M', path: 'src/a.ts' }, 'unstaged')).toBe('a.ts（変更）')
+  expect(diffTitle({ code: 'M ', path: 'src/a.ts' }, 'staged')).toBe('a.ts（コミットに含める分）')
+  expect(diffTitle({ code: '??', path: 'b.ts' }, 'unstaged')).toBe('b.ts（新規）')
+})
+
+test('a diff keeps its hunks, and a diff with none stays whole', () => {
+  const out = 'diff --git a/a.ts b/a.ts\nindex 1..2 100644\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n'
+  expect(diffHunks(out)).toBe('@@ -1 +1 @@\n-x\n+y')
+  expect(diffHunks('Binary files a/p.png and b/p.png differ\n')).toBe('Binary files a/p.png and b/p.png differ')
+})
+
+for (const side of ['unstaged', 'staged'] as const) {
+  test(`pressing a file name opens its diff in a pane (${side})`, async ($, on) => {
+    const ran: string[] = []
+    const opened: string[] = []
+    type Shown = { source?: string; title?: string }
+    const seen: { view: Shown | null } = { view: null }
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('process.run', (_, e) => {
+      const args = e.argv.slice(1).join(' ')
+      ran.push(args)
+      if (args.startsWith('diff ')) return ranWith(0, 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-x\n+y\n')
+      return ranWith(0)
+    })
+    on('ui.open', (_, e, next) => {
+      opened.push(e.id)
+      return e.id === 'git-panel-diff' ? { value: { isPlaced: true } } : next(e)
+    })
+    on('state.get', (_, e, next) => (e.key === 'status'
+      ? repoWith([{ code: side === 'staged' ? 'M ' : ' M', path: 'a.ts' }, ...(side === 'staged' ? [{ code: '??', path: 'b.ts' }] : [])])
+      : next(e)))
+    on('state.set', (_, e, next) => {
+      if (e.key === 'diff') seen.view = (e.value as { value: Shown | null } | null)?.value ?? null
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: `open:${side}:a.ts` })
+    expect(opened).toContain('git-panel-diff')
+    expect(ran).toContain(side === 'staged' ? 'diff --no-color --no-ext-diff --cached -M -- a.ts' : 'diff --no-color --no-ext-diff -- a.ts')
+    expect(seen.view?.source).toBe('@@ -1 +1 @@\n-x\n+y')
+    expect(seen.view?.title).toBe(side === 'staged' ? 'a.ts（コミットに含める分）' : 'a.ts（変更）')
+    await ui.unmount()
+  })
+}
+
+const DIFF_PANE = { ...PANE, requestId: 'git-panel-diff', props: { ...PANE.props, title: 'a.ts（変更）' } }
+const diffState = (view: Record<string, unknown> | null) => ({
+  value: { value: { shape: 'diff-1', value: view }, version: 1 },
+})
+const VIEW = { path: '/repo', file: { code: ' M', path: 'a.ts' }, side: 'unstaged', title: 'a.ts（変更）' }
+
+for (const c of [
+  { name: 'the diff pane draws the changed lines', view: { ...VIEW, source: '@@ -1 +1 @@\n-x\n+y' }, code: true, text: /緑の行＝追加/ },
+  { name: 'the diff pane says when a diff is too large', view: { ...VIEW, size: 150_000 }, code: false, text: /大きすぎて表示できません（約150千文字）/ },
+  { name: 'the diff pane says it is loading', view: VIEW, code: false, text: /読み込み中/ },
+  { name: 'the diff pane explains itself when nothing is chosen', view: null, code: false, text: /ファイル名を押すと/ },
+]) {
+  test(c.name, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => (e.key === 'diff' ? diffState(c.view) : { value: { value: undefined, version: 0 } }))
+
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount({ ...DIFF_PANE, surface })
+      expect(Boolean(await ui.find({ type: 'Code' }))).toBe(c.code)
+      expect(await ui.find({ type: 'Text', text: c.text })).toBeTruthy()
+      await ui.unmount()
+    }
+  })
+}

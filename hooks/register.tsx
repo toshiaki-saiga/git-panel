@@ -2,10 +2,12 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import { HELP, HELP_INTRO } from './help'
-import type { BranchOption, FileChange, GitMessage, GitStatus, LogRow, RefTag } from '../types'
+import type { BranchOption, DiffView, FileChange, GitMessage, GitStatus, LogRow, RefTag } from '../types'
 
 const PANE = 'git-panel'
 const TITLE = 'ソースコントロール'
+// ファイル名を押したときに開く、差分のパネル
+const DIFF_PANE = 'git-panel-diff'
 const STATUS_EVERY_MS = 15_000
 const FETCH_EVERY_MS = 5 * 60_000
 const ENV = { GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }
@@ -31,6 +33,8 @@ const branches = atom({ plugin: 'git-panel', key: 'branches' } as const, [], { s
 const pr = atom({ plugin: 'git-panel', key: 'pr' } as const, null)
 // 削除の確認中のブランチ
 const confirmDeleteBranch = atom({ plugin: 'git-panel', key: 'confirmDeleteBranch' } as const, null)
+// 差分のパネルに出しているファイルと、その中身
+const diffView = atom({ plugin: 'git-panel', key: 'diff' } as const, null, { shape: 'diff-1' })
 // PR の取り込み先（本流）
 const BASE_BRANCH = 'main'
 const GH_ENV = { ...ENV, GH_PROMPT_DISABLED: '1' }
@@ -269,6 +273,15 @@ async function git($: Dollar, args: string[], timeoutMs = 30_000) {
   return $.process.run(['git', ...args], { cwd, env: ENV, timeoutMs })
 }
 
+// ファイルを名指しする git を、リポジトリの一番上のフォルダで動かす。
+// git status のファイルの場所は一番上から数えた書き方なので、途中のフォルダで開いたセッションでも合うようにする
+async function gitAtTop($: Dollar, args: string[], timeoutMs = 30_000) {
+  const top = await git($, ['rev-parse', '--show-toplevel'])
+  const cwd = (top.exitCode === 0 && top.stdout.trim()) || (await cwdOf($))
+
+  return $.process.run(['git', ...args], { cwd, env: ENV, timeoutMs })
+}
+
 // リモートのアドレスを、ブラウザで開けるURLにする。
 // アドレスに含まれるユーザー名やトークンは、表示やリンクに出さないよう必ず取り除く
 export function toWebUrl(remote: string): string | null {
@@ -332,6 +345,7 @@ async function refresh($: Dollar, withFetch: boolean) {
     const ran = await git($, ['status', '--porcelain=v1', '-b', '-uall'])
     const next = parseStatus(ran.stdout, now)
     await update($, status, () => ({ ...next, path, fetchedAt }))
+    await refreshDiff($, next.files, path)
     await refreshLog($, next.upstream !== null)
     await refreshBranches($, next.branch)
     await refreshWeb($, path)
@@ -394,7 +408,8 @@ async function refreshLog($: Dollar, hasUpstream: boolean) {
 }
 
 // fetchAfter: 成功したら GitHub にも確認しに行く（「⟳ 更新」と同じ）
-async function act($: Dollar, label: string, steps: string[][], done: string, fetchAfter = false): Promise<boolean> {
+// atTop: ファイルを名指しする操作なので、リポジトリの一番上のフォルダで動かす
+async function act($: Dollar, label: string, steps: string[][], done: string, fetchAfter = false, atTop = false): Promise<boolean> {
   if (await read($, busy)) return false
   await update($, busy, () => label)
   await update($, message, () => null)
@@ -402,7 +417,7 @@ async function act($: Dollar, label: string, steps: string[][], done: string, fe
 
   try {
     for (const args of steps) {
-      const ran = await git($, args, 120_000)
+      const ran = atTop ? await gitAtTop($, args, 120_000) : await git($, args, 120_000)
       if (ran.exitCode !== 0) {
         const why = firstLine(ran.stderr) || firstLine(ran.stdout)
         await say($, 'error', `${label}に失敗: ${why}`)
@@ -444,7 +459,7 @@ async function hasHead($: Dollar): Promise<boolean> {
 async function stage($: Dollar, target: string) {
   const args = target === ALL ? ['add', '-A'] : ['add', '--', target]
   const done = target === ALL ? 'すべての変更をコミットに含めました' : `「${target}」をコミットに含めました`
-  await act($, 'コミットに含める', [args], done)
+  await act($, 'コミットに含める', [args], done, false, true)
 }
 
 // コミットに含めたファイルを外す（変更そのものは残る）。target が ALL ならすべて
@@ -456,7 +471,76 @@ async function unstage($: Dollar, target: string) {
     ? target === ALL ? ['reset', '-q'] : ['restore', '--staged', '--', ...paths]
     : ['rm', '--cached', '-r', '-q', '--', ...paths]
   const done = target === ALL ? 'すべてをコミットから外しました' : `「${target}」をコミットから外しました`
-  await act($, 'コミットから外す', [args], done)
+  await act($, 'コミットから外す', [args], done, false, true)
+}
+
+// ── 差分（どこを変えたか）の表示 ──
+
+// 1つの描画で扱える文字数の上限。超えたら「大きすぎる」と出す
+const MAX_DIFF = 100_000
+const DIFF_FLAGS = ['--no-color', '--no-ext-diff']
+
+// そのファイルの差分を出す git の引数。
+// 含めた分はコミット済みの内容と、まだ含めない分は含めた内容と比べる。新規ファイルは全行が追加になる
+export function diffArgs(file: FileChange, side: 'staged' | 'unstaged'): string[] {
+  if (side === 'staged') return ['diff', ...DIFF_FLAGS, '--cached', '-M', '--', ...(file.from ? [file.from] : []), file.path]
+  if (file.code === '??') return ['diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', file.path]
+  return ['diff', ...DIFF_FLAGS, '--', file.path]
+}
+
+// 差分の見出し（diff --git …）を落として、最初の変更のかたまり（@@ …）から残す。
+// かたまりがない差分（画像などのファイル、名前だけの変更）は、git の説明をそのまま残す
+export function diffHunks(out: string): string {
+  const at = out.search(/^@@ /m)
+  return (at < 0 ? out : out.slice(at)).replace(/\n$/, '')
+}
+
+export function diffTitle(file: FileChange, side: 'staged' | 'unstaged'): string {
+  const name = file.path.split('/').pop() ?? file.path
+  const which = side === 'staged' ? 'コミットに含める分' : file.code === '??' ? '新規' : '変更'
+  return `${name}（${which}）`
+}
+
+async function readDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged'): Promise<Pick<DiffView, 'source' | 'size' | 'note'>> {
+  const args = diffArgs(file, side)
+  try {
+    const ran = await gitAtTop($, args)
+    // --no-index は、違いがあると「1」で終わる（新規ファイルなら必ずそうなる）
+    if (ran.exitCode !== 0 && !(ran.exitCode === 1 && args.includes('--no-index'))) {
+      return { note: `差分を読めませんでした: ${firstLine(ran.stderr) || `git が ${ran.exitCode} で終了`}` }
+    }
+    const source = diffHunks(ran.stdout)
+    if (ran.isStdoutTruncated || source.length > MAX_DIFF) return { size: source.length }
+    return source ? { source } : { note: '表示する変更はありません（コミットされたか、元に戻された可能性があります）' }
+  } catch (error) {
+    return { note: `差分を読めませんでした: ${String(error)}` }
+  }
+}
+
+// 差分を読み込んで表示する。読んでいる間に別のファイルが押されたり、閉じられたりしたら書き込まない
+async function fillDiff($: Dollar, view: DiffView) {
+  const found = await readDiff($, view.file, view.side)
+  await update($, diffView, held =>
+    held && held.path === view.path && held.side === view.side && held.file.path === view.file.path
+      ? { path: held.path, file: held.file, side: held.side, title: held.title, ...found }
+      : held)
+}
+
+// ファイル名を押したとき。差分のパネルを手前に開いてから、中身を読む
+async function showDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged') {
+  const view: DiffView = { path: await cwdOf($), file, side, title: diffTitle(file, side) }
+  await update($, diffView, () => view)
+  const opened = await $.ui.open({ id: DIFF_PANE, title: view.title, focus: true })
+  if (!opened.isPlaced) $.ui.toast(`差分のパネルを開けませんでした: ${opened.reason}`)
+  await fillDiff($, view)
+}
+
+// 表示を更新したとき、開いている差分も読み直す。そのファイルが一覧から消えていたら最新の内容で示す
+async function refreshDiff($: Dollar, files: FileChange[], path: string) {
+  const held = await read($, diffView)
+  if (!held || held.path !== path) return
+  const now = files.find(f => f.path === held.file.path) ?? held.file
+  await fillDiff($, { ...held, file: now })
 }
 
 // 差分を Claude に渡してコミットメッセージを考えてもらう。入力済みの文はヒントとして渡す
@@ -764,6 +848,33 @@ export const register: Register = on => {
     return ran
   })
 
+  // 差分のパネルを閉じたら、表示を更新しても読み直さない（次にファイル名を押すまで）
+  on('ui.close', { id: DIFF_PANE }, async ($, e, next) => {
+    await update($, diffView, () => null)
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane', requestId: DIFF_PANE }, async ($, e) => {
+    const { Box, Text, Code } = $.ui.resolve(e)
+    const view = await read($, diffView)
+    const box = (children: RenderChildren) => <Box flexDirection="column" gap="sm" padding="md">{children}</Box>
+    if (!view) return box(<Text dimColor>ソースコントロールのパネルでファイル名を押すと、ここに変更した行が出ます。</Text>)
+    if (view.size !== undefined) {
+      return box(
+        <Text dimColor>{`変更が大きすぎて表示できません（約${Math.round(view.size / 1_000)}千文字）。Claude に「${view.file.path} の変更を要約して」と頼むのがおすすめです。`}</Text>,
+      )
+    }
+    if (view.source === undefined) return box(<Text dimColor>{view.note ?? '読み込み中…'}</Text>)
+    // 変更のかたまりがない差分（画像などのファイル、名前だけの変更）は、git の説明をそのまま出す
+    const hasHunks = /^@@ /m.test(view.source)
+    return box([
+      <Text key="legend" dimColor size="footnote">{hasHunks ? `${view.file.path}　緑の行＝追加・赤の行＝削除` : view.file.path}</Text>,
+      hasHunks
+        ? <Code key="diff" source={view.source} format="diff" path={view.file.path} />
+        : <Code key="diff" source={view.source} />,
+    ])
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text, Button, Input, Select, Link } = $.ui.resolve(e)
     const elements = $.ui.resolve(e)
@@ -895,7 +1006,10 @@ export const register: Register = on => {
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
               <Box flexDirection="row" gap="sm" flexShrink={1}>
                 <Text color={kindColor(kind)}>{kind.padEnd(4, '　')}</Text>
-                <Text wrap="truncate-middle">{file.path}</Text>
+                {/* ファイル名を押すと、差分のパネルで変更した行を見られる */}
+                <Button key={`open:${side}:${file.path}`} plain onPress={() => showDiff($, file, side)}>
+                  <Text wrap="truncate-middle">{file.path}</Text>
+                </Button>
               </Box>
               <Box flexDirection="row" gap="xs" flexShrink={0}>
                 {side === 'staged' ? (

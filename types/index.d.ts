@@ -1,6 +1,20 @@
 /** from: 名前変更のときの元の名前 */
 export type FileChange = { code: string; path: string; from?: string }
 
+/**
+ * 差分のパネルに出しているもの。path は確認したフォルダ、side はどちらの一覧から開いたか。
+ * 中身は source（差分）・size（大きすぎたときの文字数）・note（読めなかった理由など）のどれか1つ。どれもなければ読み込み中
+ */
+export type DiffView = {
+  path: string
+  file: FileChange
+  side: 'staged' | 'unstaged'
+  title: string
+  source?: string
+  size?: number
+  note?: string
+}
+
 export type GitStatus = {
   isRepo: boolean
   /** 確認したフォルダ */
@@ -61,6 +75,8 @@ declare module 'claude-code' {
       pr: { path: string; branch: string; url: string | null } | null
       /** 削除の確認中のブランチ名 */
       confirmDeleteBranch: string | null
+      /** 差分のパネルに出しているもの。閉じているときは null */
+      diff: Shaped<DiffView | null>
     }
   }
 }
