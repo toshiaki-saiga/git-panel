@@ -14,7 +14,7 @@ Cursor のソースコントロール画面のように、コミット・pull・
 - **ブランチの削除**：main 以外のブランチにいるとき「✕ このブランチを削除」で、確認のあと main に切り替えて、ローカルから削除（GitHub 側には残る。main に取り込まれていない変更があるときは削除しない）
 - **ブランチの切り替え**：手元のブランチに加え、GitHub 側にだけあるブランチ（クラウドのセッションが作ったものなど）も選んで取り込める
 - **変更の破棄**：ファイルごと、またはすべて。確認つきで、直後なら「↶ 元に戻す」で復活できる
-- **履歴**：直近20件のコミットをタイムラインで表示
+- **履歴**：直近20件のコミットを表示し、「さらに50件読む」で読み足せる。デスクトップアプリでは枝分かれを色つきの線の図で、ターミナルでは文字の線で描く。コミットを押すと変えたファイルの一覧が出て、ファイル名を押すとそのコミットの差分を表示する
 - **コンテキストの使用割合**：Claude の会話の記憶の容量をバーで表示（30%超で黄、50%超で赤）
 - **GitHub で開く**：リポジトリのページをブラウザで開くリンク
 - **使い方**：パネル右上の「？ 使い方」で、非エンジニア向けの説明を表示
@@ -103,6 +103,7 @@ claude plugin marketplace remove local-mods-git
 |---|---|
 | `hooks/register.tsx` | パネルの本体（表示と Git の操作） |
 | `hooks/help.ts` | 「？ 使い方」に出す説明文 |
+| `hooks/graph.ts` | 履歴の枝分かれの図（SVG）の計算。source-control から流用（MIT ライセンス。表示はファイルの先頭） |
 | `hooks/register.test.tsx` | 自動テスト（`claude plugin test .` で実行） |
 | `types/index.d.ts` | パネルが保存する値の型 |
 | `.claude-plugin/plugin.json` | mod の名前とバージョン |
@@ -110,4 +111,4 @@ claude plugin marketplace remove local-mods-git
 
 ## 参考にしたもの
 
-- ファイルを選んでコミットする機能と差分の表示は、[bradtraversy/traversy-claude-mods](https://github.com/bradtraversy/traversy-claude-mods) の source-control（MIT ライセンス）を参考にしました。
+- ファイルを選んでコミットする機能・差分の表示・履歴の図は、[bradtraversy/traversy-claude-mods](https://github.com/bradtraversy/traversy-claude-mods) の source-control（MIT ライセンス、Copyright (c) 2026 Brad Traversy）を参考にしました。履歴の図の計算（`hooks/graph.ts`）は同作品のコードを流用しており、ファイルの先頭に元のライセンス表示を残しています。

@@ -1,6 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
-import { ago, contextBar, diffArgs, diffHunks, diffTitle, kindOf, parseBranches, parseLog, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
+import { HEAD_COLOR, layout, rowSvg } from './graph'
+import { ago, commitFilesArgs, contextBar, diffArgs, diffHunks, diffTitle, kindOf, parseBranches, parseLog, parseNameStatus, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
 import type { RefTag } from '../types'
 
 // Claude の返事に付く使用量（中身はテストに関係ない）
@@ -8,7 +9,7 @@ const MODEL_USAGE = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens
 
 test('history rows are joined by a vertical line like a timeline', () => {
   const commit = (graph: string, hash: string) =>
-    ({ graph, hash, subject: hash, refs: [] as RefTag[], time: 0, mark: null })
+    ({ graph, hash, parents: [], isHead: false, subject: hash, refs: [] as RefTag[], time: 0, mark: null })
   const rows = timeline([
     commit('●', 'a'),
     commit('●', 'b'),
@@ -19,7 +20,7 @@ test('history rows are joined by a vertical line like a timeline', () => {
 
   const branched = timeline([
     commit('●   ', 'm'),
-    { graph: '|\\  ', hash: null, subject: '', refs: [], time: null, mark: null },
+    { graph: '|\\  ', hash: null, parents: [], isHead: false, subject: '', refs: [], time: null, mark: null },
     commit('| ●', 'x'),
     commit('●', 'y'),
   ])
@@ -181,15 +182,20 @@ test('same-name local and GitHub branches merge into one tag', () => {
 test('git log --graph output becomes rows with refs and marks', () => {
   const S = '\x1f'
   const out = [
-    `* ${S}aaa1111${S}100${S}HEAD -> refs/heads/main, refs/remotes/origin/HEAD${S}feat: 新機能`,
-    `*   ${S}bbb2222${S}90${S}refs/remotes/origin/main, tag: refs/tags/v1${S}Merge pull request #1`,
+    `* ${S}aaa1111${S}bbb2222${S}100${S}HEAD -> refs/heads/main, refs/remotes/origin/HEAD${S}feat: 新機能`,
+    `*   ${S}bbb2222${S}ddd4444 ccc3333${S}90${S}refs/remotes/origin/main, tag: refs/tags/v1${S}Merge pull request #1`,
     '|\\  ',
-    `| * ${S}ccc3333${S}80${S}${S}fix: 修正`,
+    `| * ${S}ccc3333${S}${S}80${S}${S}fix: 修正`,
   ].join('\n')
   const rows = parseLog(out, new Set(['aaa1111']), new Set(['ccc3333']))
 
   expect(rows.length).toBe(4)
   expect(rows[0]?.graph).toBe('●')
+  expect(rows[0]?.isHead).toBe(true)
+  expect(rows[0]?.parents).toEqual(['bbb2222'])
+  expect(rows[1]?.isHead).toBe(false)
+  expect(rows[1]?.parents).toEqual(['ddd4444', 'ccc3333'])
+  expect(rows[3]?.parents).toEqual([])
   expect(rows[0]?.refs).toEqual([{ name: 'main', where: 'local' }])
   expect(rows[0]?.mark).toBe('local')
   expect(rows[0]?.time).toBe(100_000)
@@ -365,8 +371,8 @@ test('pane lists the recent commits with their marks', async ($, on) => {
       } }, version: 1 } }
     }
     if (e.key === 'log') {
-      return { value: { value: { shape: 'log-2', value: [
-        { graph: '●', hash: 'aaa1111', subject: 'feat: 新機能', refs: [{ name: 'main', where: 'local' }], time: 0, mark: 'local' },
+      return { value: { value: { shape: 'log-3', value: [
+        { graph: '●', hash: 'aaa1111', parents: [], isHead: true, subject: 'feat: 新機能', refs: [{ name: 'main', where: 'local' }], time: 0, mark: 'local' },
       ] }, version: 1 } }
     }
     return { value: { value: undefined, version: 0 } }
@@ -381,7 +387,8 @@ test('pane lists the recent commits with their marks', async ($, on) => {
     // 「main」の横に、ローカルの印が付く（Desktop は同じ大きさの SVG、ターミナルは1文字）
     expect(await ui.find({ type: 'Text', text: /^main$/ })).toBeTruthy()
     if (surface === 'desktop') {
-      expect((await ui.find({ type: 'Svg' }))?.props).toMatchObject({ alt: 'ローカル', width: 14, height: 14 })
+      const svgs = await ui.findAll({ type: 'Svg' })
+      expect(svgs.find(svg => svg.props.alt === 'ローカル')?.props).toMatchObject({ alt: 'ローカル', width: 14, height: 14 })
     } else {
       expect(await ui.find({ type: 'Text', text: /^⌂$/ })).toBeTruthy()
     }
@@ -917,5 +924,141 @@ for (const c of [
       expect(await ui.find({ type: 'Text', text: c.text })).toBeTruthy()
       await ui.unmount()
     }
+  })
+}
+
+// ── 履歴の図 ──
+
+test('the lanes follow branches and merges', () => {
+  // main: m (合流) ← a ← root、枝: b ← root が m に合流
+  const nodes = layout([
+    { hash: 'm', parents: ['a', 'b'], isHead: true, isUpstream: false },
+    { hash: 'b', parents: ['root'], isHead: false, isUpstream: false },
+    { hash: 'a', parents: ['root'], isHead: false, isUpstream: false },
+    { hash: 'root', parents: [], isHead: false, isUpstream: false },
+  ])
+  // a の行の下では、a から root への線と b から root への線が並び、root の行で1つになる
+  expect(nodes.map(n => n.output.length)).toEqual([2, 2, 2, 0])
+  // 今いる位置の線は青
+  expect(nodes[0]?.output[0]?.color).toBe(HEAD_COLOR)
+  expect(rowSvg({ hash: 'm', parents: ['a', 'b'], isHead: true, isUpstream: false }, nodes[0]!)).toMatch(/^<svg /)
+})
+
+test('a commit\'s files are read from name-status, renames with both names', () => {
+  expect(parseNameStatus('M\0src/a.ts\0R100\0old.md\0new.md\0A\0b.ts\0'))
+    .toEqual([
+      { code: 'M ', path: 'src/a.ts' },
+      { code: 'R ', path: 'new.md', from: 'old.md' },
+      { code: 'A ', path: 'b.ts' },
+    ])
+  expect(commitFilesArgs({ hash: 'c1', parents: ['p1'] })).toEqual(['diff-tree', '--no-commit-id', '-r', '-z', '-M', '--name-status', 'p1', 'c1'])
+  expect(commitFilesArgs({ hash: 'c1', parents: [] })).toEqual(['diff-tree', '--no-commit-id', '-r', '-z', '-M', '--name-status', '--root', 'c1'])
+  expect(diffArgs({ code: 'M ', path: 'a.ts' }, 'commit', { hash: 'c1', parents: ['p1'] }))
+    .toEqual(['diff-tree', '-p', '-M', '--no-color', '--no-ext-diff', '--no-commit-id', 'p1', 'c1', '--', 'a.ts'])
+  expect(diffTitle({ code: 'M ', path: 'src/a.ts' }, 'commit', { hash: '1234567890', parents: [] })).toBe('a.ts（1234567）')
+})
+
+const historyState = (count: number) => ({
+  value: { value: { shape: 'log-3', value: Array.from({ length: count }, (_, i) => ({
+    graph: '●', hash: `h${i}`, parents: i < count - 1 ? [`h${i + 1}`] : [], isHead: i === 0,
+    subject: `commit ${i}`, refs: [], time: 0, mark: null,
+  })) }, version: 1 },
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`history draws ${surface === 'desktop' ? 'a lane picture' : 'text lines'} and offers more when full (${surface})`, async ($, on) => {
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('state.get', (_, e) => {
+      if (e.key === 'status') return repoWith([])
+      if (e.key === 'log') return historyState(20)
+      return { value: { value: undefined, version: 0 } }
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /履歴（直近20件）/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'more', text: /さらに50件読む/ })).toBeTruthy()
+    const svgs = await ui.findAll({ type: 'Svg' })
+    expect(svgs.filter(svg => String(svg.props.source).includes('<circle')).length).toBe(surface === 'desktop' ? 20 : 0)
+    await ui.unmount()
+  })
+}
+
+test('fewer commits than the limit means no "more" button', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('state.get', (_, e) => {
+    if (e.key === 'status') return repoWith([])
+    if (e.key === 'log') return historyState(5)
+    return { value: { value: undefined, version: 0 } }
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Button', key: 'more' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('"more" reads 50 more commits', async ($, on) => {
+  const ran: string[] = []
+  // 最初は20件の履歴から始め、パネルが書き込んだあとはその値を読む
+  let isLogWritten = false
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('process.run', (_, e) => {
+    ran.push(e.argv.slice(1).join(' '))
+    return ranWith(0)
+  })
+  on('state.get', (_, e, next) => {
+    if (e.key === 'status') return repoWith([])
+    if (e.key === 'log' && !isLogWritten) return { value: { ...historyState(20).value, version: 0 } }
+    return next(e)
+  })
+  on('state.set', (_, e, next) => {
+    if (e.key === 'log') isLogWritten = true
+    return next(e)
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'more' })
+  expect(ran.some(args => args.startsWith('log --graph --decorate=full -n 70 '))).toBe(true)
+  await ui.unmount()
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`pressing a commit lists its files, and a file opens its diff (${surface})`, async ($, on) => {
+    const ran: string[] = []
+    const seen: { diff: { title?: string; source?: string } | null } = { diff: null }
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('process.run', (_, e) => {
+      const args = e.argv.slice(1).join(' ')
+      ran.push(args)
+      if (args.startsWith('diff-tree --no-commit-id -r -z')) return ranWith(0, 'M\0src/a.ts\0A\0b.ts\0')
+      if (args.startsWith('diff-tree -p')) return ranWith(0, '@@ -1 +1 @@\n-x\n+y\n')
+      return ranWith(0)
+    })
+    on('ui.open', (_, e, next) => (e.id === 'git-panel-diff' ? { value: { isPlaced: true } } : next(e)))
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status') return repoWith([])
+      if (e.key === 'log') return historyState(3)
+      return next(e)
+    })
+    on('state.set', (_, e, next) => {
+      if (e.key === 'diff') seen.diff = (e.value as { value: { title?: string; source?: string } | null } | null)?.value ?? null
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface })
+    await ui.press({ key: 'commit:h1' })
+    expect(ran).toContain('diff-tree --no-commit-id -r -z -M --name-status h2 h1')
+    expect(await ui.find({ type: 'Button', key: 'cfile:h1:src/a.ts' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'cfile:h1:b.ts' })).toBeTruthy()
+
+    await ui.press({ key: 'cfile:h1:src/a.ts' })
+    expect(ran).toContain('diff-tree -p -M --no-color --no-ext-diff --no-commit-id h2 h1 -- src/a.ts')
+    expect(seen.diff?.title).toBe('a.ts（h1）')
+    expect(seen.diff?.source).toBe('@@ -1 +1 @@\n-x\n+y')
+
+    // もう一度押すと閉じる
+    await ui.press({ key: 'commit:h1' })
+    expect(await ui.find({ type: 'Button', key: 'cfile:h1:src/a.ts' })).toBe(undefined)
+    await ui.unmount()
   })
 }

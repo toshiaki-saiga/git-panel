@@ -2,7 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import { HELP, HELP_INTRO } from './help'
-import type { BranchOption, DiffView, FileChange, GitMessage, GitStatus, LogRow, RefTag } from '../types'
+import { graphWidth as laneWidth, layout, passSvg, ROW_HEIGHT, rowSvg } from './graph'
+import type { BranchOption, CommitRef, DiffSide, DiffView, FileChange, GitMessage, GitStatus, LogRow, RefTag } from '../types'
 
 const PANE = 'git-panel'
 const TITLE = 'ソースコントロール'
@@ -18,7 +19,7 @@ const status = atom({ plugin: 'git-panel', key: 'status' } as const, null, {
 const draft = atom({ plugin: 'git-panel', key: 'draft' } as const, '')
 const busy = atom({ plugin: 'git-panel', key: 'busy' } as const, null)
 const message = atom({ plugin: 'git-panel', key: 'message' } as const, null)
-const log = atom({ plugin: 'git-panel', key: 'log' } as const, [], { shape: 'log-2' })
+const log = atom({ plugin: 'git-panel', key: 'log' } as const, [], { shape: 'log-3' })
 const confirmDiscard = atom({ plugin: 'git-panel', key: 'confirmDiscard' } as const, null)
 const undoable = atom({ plugin: 'git-panel', key: 'undoable' } as const, null)
 const ALL = '*'
@@ -35,11 +36,17 @@ const pr = atom({ plugin: 'git-panel', key: 'pr' } as const, null)
 const confirmDeleteBranch = atom({ plugin: 'git-panel', key: 'confirmDeleteBranch' } as const, null)
 // 差分のパネルに出しているファイルと、その中身
 const diffView = atom({ plugin: 'git-panel', key: 'diff' } as const, null, { shape: 'diff-1' })
+// 履歴に出す件数（最初は20件）と、開いているコミット
+const logLimit = atom({ plugin: 'git-panel', key: 'logLimit' } as const, 20)
+const openCommit = atom({ plugin: 'git-panel', key: 'openCommit' } as const, null, { shape: 'commit-1' })
 // PR の取り込み先（本流）
 const BASE_BRANCH = 'main'
 const GH_ENV = { ...ENV, GH_PROMPT_DISABLED: '1' }
 
-const LOG_COUNT = 20
+// 「さらに50件」で増やす件数（最初の表示件数は logLimit の初期値の20件）
+const LOG_PAGE = 50
+// 開いたコミットのファイル一覧に出す上限
+const COMMIT_FILES_MAX = 100
 // 使用割合の色の切り替え（%）。この値を超えたら黄色・赤にする
 const CONTEXT_WARN = 30
 const CONTEXT_ERROR = 50
@@ -144,21 +151,25 @@ export const REF_STYLE = {
   tag: { color: undefined, icons: ['tag'] },
 } as const satisfies Record<RefTag['where'], { color: string | undefined; icons: readonly IconName[] }>
 
-// `git log --graph` の出力を、線の部分とコミットの中身に分ける
+// `git log --graph` の出力を、線の部分とコミットの中身に分ける。
+// 1行は「線 SEP ハッシュ SEP 親（空白区切り） SEP 時刻 SEP 名札 SEP 件名」
 export function parseLog(out: string, outgoing: Set<string>, incoming: Set<string>): LogRow[] {
   return out
     .split('\n')
     .filter(line => line.trim().length > 0)
     .map(line => {
-      const [graph = '', hash, time, refs, ...rest] = line.split(SEP)
+      const [graph = '', hash, parents, time, refs, ...rest] = line.split(SEP)
       if (hash === undefined) {
-        return { graph: line.trimEnd(), hash: null, subject: '', refs: [], time: null, mark: null }
+        return { graph: line.trimEnd(), hash: null, parents: [], isHead: false, subject: '', refs: [], time: null, mark: null }
       }
       const names = refTags(refs ?? '')
 
       return {
         graph: graph.trimEnd().replaceAll('*', '●'),
         hash,
+        parents: (parents ?? '').split(' ').filter(Boolean),
+        // 「HEAD -> refs/heads/main」や、ブランチの外にいるときの「HEAD」
+        isHead: (refs ?? '').split(', ').some(ref => ref === 'HEAD' || ref.startsWith('HEAD -> ')),
         subject: rest.join(SEP),
         refs: names,
         time: time ? Number(time) * 1000 : null,
@@ -200,7 +211,7 @@ export function timeline(rows: LogRow[]): LogRow[] {
     // 次もコミットの行なら、その間に縦線を足す（git 自身の線の行があるときは足さない）
     if (row.hash !== null && nextRow?.hash != null) {
       const bridge = line(row.graph).replace(/[^│●]/g, ' ').replaceAll('●', '│').trimEnd()
-      out.push({ graph: bridge, hash: null, subject: '', refs: [], time: null, mark: null, bridge: true })
+      out.push({ graph: bridge, hash: null, parents: [], isHead: false, subject: '', refs: [], time: null, mark: null, bridge: true })
     }
   })
   return out
@@ -356,7 +367,7 @@ async function refresh($: Dollar, withFetch: boolean) {
 }
 
 async function hashes($: Dollar, range: string): Promise<Set<string>> {
-  const ran = await git($, ['log', '--format=%h', range])
+  const ran = await git($, ['log', '--format=%H', range])
 
   return new Set(ran.exitCode === 0 ? ran.stdout.split('\n').filter(Boolean) : [])
 }
@@ -399,12 +410,64 @@ async function refreshLog($: Dollar, hasUpstream: boolean) {
   const outgoing = hasUpstream ? await hashes($, '@{u}..HEAD') : new Set<string>()
   const incoming = hasUpstream ? await hashes($, 'HEAD..@{u}') : new Set<string>()
   const refs = hasUpstream ? ['HEAD', '@{u}'] : ['HEAD']
+  const count = await read($, logLimit)
   const ran = await git($, [
-    'log', '--graph', '--decorate=full', '-n', String(LOG_COUNT),
-    `--format=${SEP}%h${SEP}%ct${SEP}%D${SEP}%s`, ...refs,
+    'log', '--graph', '--decorate=full', '-n', String(count),
+    `--format=${SEP}%H${SEP}%P${SEP}%ct${SEP}%D${SEP}%s`, ...refs,
   ])
   const rows = ran.exitCode === 0 ? parseLog(ran.stdout, outgoing, incoming) : []
   await update($, log, () => rows)
+}
+
+// 「さらに50件」：履歴を読み足す
+async function loadMore($: Dollar) {
+  await update($, logLimit, n => n + LOG_PAGE)
+  await refreshLog($, Boolean((await read($, status))?.upstream))
+}
+
+// diff-tree --name-status -z の出力を、ファイルの一覧にする（名前変更・コピーは元の名前も持つ）
+export function parseNameStatus(out: string): FileChange[] {
+  const fields = out.split('\0')
+  const files: FileChange[] = []
+  for (let i = 0; i < fields.length; i++) {
+    const letter = fields[i]?.[0]
+    if (!letter) continue
+    if (letter === 'R' || letter === 'C') {
+      const from = fields[++i] ?? ''
+      files.push({ code: `${letter} `, path: fields[++i] ?? '', from })
+    } else {
+      files.push({ code: `${letter} `, path: fields[++i] ?? '' })
+    }
+  }
+  return files
+}
+
+// そのコミットで変えたファイルを出す git の引数（1つ前＝最初の親と比べる）
+export function commitFilesArgs(commit: CommitRef): string[] {
+  const parent = commit.parents[0]
+  return ['diff-tree', '--no-commit-id', '-r', '-z', '-M', '--name-status', ...(parent ? [parent, commit.hash] : ['--root', commit.hash])]
+}
+
+// 履歴のコミットを押したとき。開いていれば閉じ、閉じていればファイルの一覧を読んで開く
+async function toggleCommit($: Dollar, commit: CommitRef) {
+  const held = await read($, openCommit)
+  const path = await cwdOf($)
+  if (held && held.path === path && held.hash === commit.hash) {
+    await update($, openCommit, () => null)
+    return
+  }
+  await update($, openCommit, () => ({ path, hash: commit.hash, parents: commit.parents, files: null }))
+  let found: { files: FileChange[] | null; note?: string }
+  try {
+    const ran = await gitAtTop($, commitFilesArgs(commit))
+    found = ran.exitCode === 0
+      ? { files: parseNameStatus(ran.stdout) }
+      : { files: [], note: `ファイルの一覧を読めませんでした: ${firstLine(ran.stderr)}` }
+  } catch (error) {
+    found = { files: [], note: `ファイルの一覧を読めませんでした: ${String(error)}` }
+  }
+  // 読んでいる間に別のコミットが押されたら書き込まない
+  await update($, openCommit, now => (now && now.hash === commit.hash && now.path === path ? { ...now, ...found } : now))
 }
 
 // fetchAfter: 成功したら GitHub にも確認しに行く（「⟳ 更新」と同じ）
@@ -481,9 +544,15 @@ const MAX_DIFF = 100_000
 const DIFF_FLAGS = ['--no-color', '--no-ext-diff']
 
 // そのファイルの差分を出す git の引数。
-// 含めた分はコミット済みの内容と、まだ含めない分は含めた内容と比べる。新規ファイルは全行が追加になる
-export function diffArgs(file: FileChange, side: 'staged' | 'unstaged'): string[] {
-  if (side === 'staged') return ['diff', ...DIFF_FLAGS, '--cached', '-M', '--', ...(file.from ? [file.from] : []), file.path]
+// 含めた分はコミット済みの内容と、まだ含めない分は含めた内容と比べる。新規ファイルは全行が追加になる。
+// 履歴のコミットのファイルは、そのコミットの1つ前（最初の親）と比べる
+export function diffArgs(file: FileChange, side: DiffSide, commit?: CommitRef): string[] {
+  const names = ['--', ...(file.from ? [file.from] : []), file.path]
+  if (side === 'commit' && commit) {
+    const parent = commit.parents[0]
+    return ['diff-tree', '-p', '-M', ...DIFF_FLAGS, '--no-commit-id', ...(parent ? [parent, commit.hash] : ['--root', commit.hash]), ...names]
+  }
+  if (side === 'staged') return ['diff', ...DIFF_FLAGS, '--cached', '-M', ...names]
   if (file.code === '??') return ['diff', ...DIFF_FLAGS, '--no-index', '--', '/dev/null', file.path]
   return ['diff', ...DIFF_FLAGS, '--', file.path]
 }
@@ -495,14 +564,16 @@ export function diffHunks(out: string): string {
   return (at < 0 ? out : out.slice(at)).replace(/\n$/, '')
 }
 
-export function diffTitle(file: FileChange, side: 'staged' | 'unstaged'): string {
+export function diffTitle(file: FileChange, side: DiffSide, commit?: CommitRef): string {
   const name = file.path.split('/').pop() ?? file.path
-  const which = side === 'staged' ? 'コミットに含める分' : file.code === '??' ? '新規' : '変更'
+  const which = side === 'commit' && commit
+    ? commit.hash.slice(0, 7)
+    : side === 'staged' ? 'コミットに含める分' : file.code === '??' ? '新規' : '変更'
   return `${name}（${which}）`
 }
 
-async function readDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged'): Promise<Pick<DiffView, 'source' | 'size' | 'note'>> {
-  const args = diffArgs(file, side)
+async function readDiff($: Dollar, view: DiffView): Promise<Pick<DiffView, 'source' | 'size' | 'note'>> {
+  const args = diffArgs(view.file, view.side, view.commit)
   try {
     const ran = await gitAtTop($, args)
     // --no-index は、違いがあると「1」で終わる（新規ファイルなら必ずそうなる）
@@ -519,16 +590,17 @@ async function readDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged'
 
 // 差分を読み込んで表示する。読んでいる間に別のファイルが押されたり、閉じられたりしたら書き込まない
 async function fillDiff($: Dollar, view: DiffView) {
-  const found = await readDiff($, view.file, view.side)
+  const found = await readDiff($, view)
   await update($, diffView, held =>
-    held && held.path === view.path && held.side === view.side && held.file.path === view.file.path
-      ? { path: held.path, file: held.file, side: held.side, title: held.title, ...found }
+    held && held.path === view.path && held.side === view.side && held.file.path === view.file.path &&
+    held.commit?.hash === view.commit?.hash
+      ? { path: held.path, file: held.file, side: held.side, ...(held.commit ? { commit: held.commit } : {}), title: held.title, ...found }
       : held)
 }
 
 // ファイル名を押したとき。差分のパネルを手前に開いてから、中身を読む
-async function showDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged') {
-  const view: DiffView = { path: await cwdOf($), file, side, title: diffTitle(file, side) }
+async function showDiff($: Dollar, file: FileChange, side: DiffSide, commit?: CommitRef) {
+  const view: DiffView = { path: await cwdOf($), file, side, ...(commit ? { commit } : {}), title: diffTitle(file, side, commit) }
   await update($, diffView, () => view)
   const opened = await $.ui.open({ id: DIFF_PANE, title: view.title, focus: true })
   if (!opened.isPlaced) $.ui.toast(`差分のパネルを開けませんでした: ${opened.reason}`)
@@ -538,7 +610,8 @@ async function showDiff($: Dollar, file: FileChange, side: 'staged' | 'unstaged'
 // 表示を更新したとき、開いている差分も読み直す。そのファイルが一覧から消えていたら最新の内容で示す
 async function refreshDiff($: Dollar, files: FileChange[], path: string) {
   const held = await read($, diffView)
-  if (!held || held.path !== path) return
+  // 履歴のコミットの差分は変わらないので読み直さない
+  if (!held || held.path !== path || held.side === 'commit') return
   const now = files.find(f => f.path === held.file.path) ?? held.file
   await fillDiff($, { ...held, file: now })
 }
@@ -978,6 +1051,83 @@ export const register: Register = on => {
     const rows = timeline(history)
     const graphWidth = Math.max(1, ...rows.map(row => row.graph.length))
 
+    // 履歴の図。デスクトップでは SVG で枝分かれを描き、ターミナルでは git の線の文字で描く
+    const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+    const commits = history.filter(row => row.hash !== null)
+    // 追跡先（例: origin/main）の名前の部分。この名札が付いたコミットの線を紫にする
+    const upstreamName = s.upstream?.split('/').slice(1).join('/') ?? null
+    const graphCommits = commits.map(row => ({
+      hash: row.hash ?? '',
+      parents: row.parents,
+      isHead: row.isHead,
+      isUpstream: row.refs.some(ref => (ref.where === 'both' || ref.where === 'github') && ref.name === upstreamName),
+    }))
+    const nodes = Svg ? layout(graphCommits) : []
+    const limit = await read($, logLimit)
+    const opened = await read($, openCommit)
+    const openHere = opened && opened.path === where ? opened : null
+
+    // コミットの行の、図より右の部分（件名・名札・経過時間）。件名を押すとファイルの一覧を開く
+    const commitInfo = (row: LogRow) => (
+      <Box flexDirection="row" gap="sm" alignItems="center" flexGrow={1} flexShrink={1} minWidth={0}>
+        <Box flexDirection="row" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
+          {row.mark === 'local' && <Text color="warning">↑</Text>}
+          {row.mark === 'incoming' && <Text color="warning">↓</Text>}
+          <Button key={`commit:${row.hash}`} plain onPress={() => toggleCommit($, { hash: row.hash ?? '', parents: row.parents })}>
+            <Text wrap="truncate-end" dimColor={row.mark === 'incoming'} weight={openHere?.hash === row.hash ? 'semibold' : undefined}>
+              {row.subject}
+            </Text>
+          </Button>
+        </Box>
+        <Box flexDirection="row" gap="xs" flexShrink={0}>
+          {row.refs.slice(0, 2).map(ref => {
+            const style = REF_STYLE[ref.where]
+            const name = (
+              <Text color={style.color} dimColor={ref.where === 'tag'} weight="semibold" wrap="truncate-end">
+                {ref.name}
+              </Text>
+            )
+            const icons = style.icons.map(icon)
+            return (
+              <Box key={`${ref.where}-${ref.name}`} flexDirection="row" gap="xs" alignItems="center" flexShrink={1} minWidth={0}>
+                {ref.where === 'tag' ? [...icons, name] : [name, ...icons]}
+              </Box>
+            )
+          })}
+          {row.refs.length > 2 && <Text dimColor>ほか{row.refs.length - 2}</Text>}
+          {row.time !== null && <Text dimColor>{ago(row.time, s.checkedAt)}</Text>}
+        </Box>
+      </Box>
+    )
+
+    // 開いたコミットの下に出す、そのコミットで変えたファイルの行。lead は左に通す線
+    const commitFiles = (row: LogRow, lead: () => RenderChildren) => {
+      if (!openHere || row.hash === null || openHere.hash !== row.hash) return []
+      const line = (key: string, children: RenderChildren) => (
+        <Box key={`${row.hash}:${key}`} flexDirection="row" gap="sm" alignItems="center">{lead()}{children}</Box>
+      )
+      if (openHere.files === null) return [line('loading', <Text dimColor>読み込み中…</Text>)]
+      if (openHere.note) return [line('note', <Text color="error">{openHere.note}</Text>)]
+      if (openHere.files.length === 0) return [line('none', <Text dimColor>ファイルの変更はありません（合流だけのコミットなど）</Text>)]
+      const ref: CommitRef = { hash: openHere.hash, parents: openHere.parents }
+      return [
+        ...openHere.files.slice(0, COMMIT_FILES_MAX).map(file => {
+          const kind = kindOf(file.code, 'staged')
+          return line(`file:${file.path}`, [
+            <Text key="kind" color={kindColor(kind)}>{kind.padEnd(4, '　')}</Text>,
+            <Box key="name" flexShrink={1} minWidth={0}>
+              <Button key={`cfile:${row.hash}:${file.path}`} plain onPress={() => showDiff($, file, 'commit', ref)}>
+                <Text wrap="truncate-middle">{file.path}</Text>
+              </Button>
+            </Box>,
+          ])
+        }),
+        ...(openHere.files.length > COMMIT_FILES_MAX
+          ? [line('more', <Text dimColor>…ほか {openHere.files.length - COMMIT_FILES_MAX}件</Text>)]
+          : []),
+      ]
+    }
+
     const confirmRow = (target: string) => (
       <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap" paddingLeft="md">
         <Text color="warning">
@@ -1177,47 +1327,55 @@ export const register: Register = on => {
 
         <Box flexDirection="column" gap="sm">
           {divider}
-          <Text weight="bold">履歴（直近{LOG_COUNT}件）</Text>
+          <Text weight="bold">履歴（直近{commits.length}件）</Text>
           {history.length === 0 && <Text dimColor>まだコミットがありません</Text>}
           <Box flexDirection="column">
-            {rows.map((row, index) =>
-              row.hash === null ? (
-                // つなぎの縦線は小さい文字で半分の高さに切り詰め、短くする（ターミナルは1行単位なので変わらない）
-                <Box key={`line-${index}`} width={graphWidth} height={row.bridge ? 0.5 : undefined} overflow={row.bridge ? 'hidden' : undefined}>
-                  <Text mono dimColor size={row.bridge ? 'caption' : undefined}>{row.graph}</Text>
-                </Box>
-              ) : (
-                <Box key={row.hash} flexDirection="row" gap="sm" alignItems="center">
-                  <Box width={graphWidth} flexShrink={0}>
-                    <Text mono color="suggestion">{row.graph}</Text>
-                  </Box>
-                  <Box flexDirection="row" gap="xs" flexGrow={1} flexShrink={1} minWidth={0}>
-                    {row.mark === 'local' && <Text color="warning">↑</Text>}
-                    {row.mark === 'incoming' && <Text color="warning">↓</Text>}
-                    <Text wrap="truncate-end" dimColor={row.mark === 'incoming'}>{row.subject}</Text>
-                  </Box>
-                  <Box flexDirection="row" gap="xs" flexShrink={0}>
-                    {row.refs.slice(0, 2).map(ref => {
-                      const style = REF_STYLE[ref.where]
-                      const name = (
-                        <Text color={style.color} dimColor={ref.where === 'tag'} weight="semibold" wrap="truncate-end">
-                          {ref.name}
-                        </Text>
-                      )
-                      const icons = style.icons.map(icon)
-                      return (
-                        <Box key={`${ref.where}-${ref.name}`} flexDirection="row" gap="xs" alignItems="center" flexShrink={1} minWidth={0}>
-                          {ref.where === 'tag' ? [...icons, name] : [name, ...icons]}
-                        </Box>
-                      )
-                    })}
-                    {row.refs.length > 2 && <Text dimColor>ほか{row.refs.length - 2}</Text>}
-                    {row.time !== null && <Text dimColor>{ago(row.time, s.checkedAt)}</Text>}
-                  </Box>
-                </Box>
-              ),
-            )}
+            {Svg
+              // デスクトップ：枝分かれを色つきの線の図で描く（1コミット1行）
+              ? commits.flatMap((row, index) => {
+                const node = nodes[index]
+                if (!node || row.hash === null) return []
+                return [
+                  <Box key={row.hash} flexDirection="row" gap="sm" alignItems="center">
+                    <Box flexShrink={0}>
+                      <Svg source={rowSvg(graphCommits[index] ?? { hash: row.hash, parents: row.parents, isHead: row.isHead, isUpstream: false }, node)} alt="" width={laneWidth(node)} height={ROW_HEIGHT} />
+                    </Box>
+                    {commitInfo(row)}
+                  </Box>,
+                  ...commitFiles(row, () => (
+                    <Box flexShrink={0}>
+                      <Svg source={passSvg(node)} alt="" width={laneWidth(node)} height={ROW_HEIGHT} />
+                    </Box>
+                  )),
+                ]
+              })
+              // ターミナル：git の線（│ ●）で描く
+              : rows.flatMap((row, index) =>
+                row.hash === null ? [
+                  // つなぎの縦線は小さい文字で半分の高さに切り詰め、短くする（ターミナルは1行単位なので変わらない）
+                  <Box key={`line-${index}`} width={graphWidth} height={row.bridge ? 0.5 : undefined} overflow={row.bridge ? 'hidden' : undefined}>
+                    <Text mono dimColor size={row.bridge ? 'caption' : undefined}>{row.graph}</Text>
+                  </Box>,
+                ] : [
+                  <Box key={row.hash} flexDirection="row" gap="sm" alignItems="center">
+                    <Box width={graphWidth} flexShrink={0}>
+                      <Text mono color="suggestion">{row.graph}</Text>
+                    </Box>
+                    {commitInfo(row)}
+                  </Box>,
+                  ...commitFiles(row, () => (
+                    <Box width={graphWidth} flexShrink={0}>
+                      <Text mono color="suggestion">{row.graph.replaceAll('●', '│')}</Text>
+                    </Box>
+                  )),
+                ])}
           </Box>
+          {commits.length >= limit && (
+            <Box>
+              <Button key="more" label={`さらに${LOG_PAGE}件読む`} plain dimColor onPress={() => loadMore($)} />
+            </Box>
+          )}
+          {commits.length > 0 && <Text dimColor size="footnote">コミットを押すと、そのコミットで変えたファイルが出ます。ファイル名を押すと変更内容を表示します</Text>}
           {history.some(row => row.mark || row.refs.length > 0) && (
             <Box flexDirection="row" gap="sm" alignItems="center" flexWrap="wrap">
               <Box flexDirection="row" gap="xs" alignItems="center">{icon('local')}<Text dimColor>ローカル</Text></Box>

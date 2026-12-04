@@ -1,14 +1,21 @@
 /** from: 名前変更のときの元の名前 */
 export type FileChange = { code: string; path: string; from?: string }
 
+/** 変更一覧のどちらの側か。commit は履歴のコミットで変えたファイル */
+export type DiffSide = 'staged' | 'unstaged' | 'commit'
+
+/** 履歴で開いたコミット。parents: 親のコミット（1つ目と比べる） */
+export type CommitRef = { hash: string; parents: string[] }
+
 /**
- * 差分のパネルに出しているもの。path は確認したフォルダ、side はどちらの一覧から開いたか。
+ * 差分のパネルに出しているもの。path は確認したフォルダ、side はどの一覧から開いたか（commit なら commit も持つ）。
  * 中身は source（差分）・size（大きすぎたときの文字数）・note（読めなかった理由など）のどれか1つ。どれもなければ読み込み中
  */
 export type DiffView = {
   path: string
   file: FileChange
-  side: 'staged' | 'unstaged'
+  side: DiffSide
+  commit?: CommitRef
   title: string
   source?: string
   size?: number
@@ -30,13 +37,18 @@ export type GitStatus = {
   fetchedAt: number | null
 }
 
-/** 履歴の1行。コミットの行と、枝分かれの線だけの行がある */
 /** 履歴の行に付ける名札。both: 手元とGitHubの両方 / local: 手元だけ / github: GitHubだけ / tag: タグ */
 export type RefTag = { name: string; where: 'both' | 'local' | 'github' | 'tag' }
 
+/** 履歴の1行。コミットの行と、枝分かれの線だけの行（hash が null）がある */
 export type LogRow = {
+  /** git log --graph の線の部分（ターミナルで使う） */
   graph: string
   hash: string | null
+  /** 親のコミット（デスクトップの図で使う） */
+  parents: string[]
+  /** 今いる位置（HEAD）のコミットか */
+  isHead: boolean
   subject: string
   refs: RefTag[]
   time: number | null
@@ -77,6 +89,13 @@ declare module 'claude-code' {
       confirmDeleteBranch: string | null
       /** 差分のパネルに出しているもの。閉じているときは null */
       diff: Shaped<DiffView | null>
+      /** 履歴に出す件数。「さらに50件」で増える */
+      logLimit: number
+      /**
+       * 履歴で開いているコミットと、そのコミットで変えたファイル。
+       * files が null なら読み込み中、note は読めなかった理由。path は確認したフォルダ
+       */
+      openCommit: Shaped<(CommitRef & { path: string; files: FileChange[] | null; note?: string }) | null>
     }
   }
 }
