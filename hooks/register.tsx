@@ -39,6 +39,12 @@ const diffView = atom({ plugin: 'git-panel', key: 'diff' } as const, null, { sha
 // 履歴に出す件数（最初は20件）と、開いているコミット
 const logLimit = atom({ plugin: 'git-panel', key: 'logLimit' } as const, 20)
 const openCommit = atom({ plugin: 'git-panel', key: 'openCommit' } as const, null, { shape: 'commit-1' })
+// パネルを自分で閉じたか（閉じている間だけ、入力欄の横に「Git」ボタンを出す）
+const paneClosed = atom({ plugin: 'git-panel', key: 'paneClosed' } as const, false)
+// 入力欄の横のボタンを出すのに要る幅（文字数）
+const REOPEN_COLUMNS = 6
+const REOPEN = 'reopen'
+const REOPEN_LABEL = '📂 Git'
 // PR の取り込み先（本流）
 const BASE_BRANCH = 'main'
 const GH_ENV = { ...ENV, GH_PROMPT_DISABLED: '1' }
@@ -869,6 +875,12 @@ export function contextBar(percent: number, columns: number): { filled: string; 
   return { filled: BAR_FILLED.repeat(on), empty: BAR_EMPTY.repeat(cells - on), level }
 }
 
+// ソースコントロールのパネルを開き、入力欄の横のボタンを消す
+async function openPane($: Dollar) {
+  await update($, paneClosed, () => false)
+  return $.ui.open({ id: PANE, title: TITLE })
+}
+
 export const register: Register = on => {
   // 応答のたびにコンテキストの使用割合を受け取る
   on('session.measure', async ($, e, next) => {
@@ -882,7 +894,7 @@ export const register: Register = on => {
       name: 'git-panel',
       description: 'ソースコントロールのパネルを開く',
     })
-    void $.ui.open({ id: PANE, title: TITLE })
+    void openPane($)
     const usage = await $.session.usage()
     await update($, contextPercent, () => usage.context.percent ?? null)
     void refresh($, true)
@@ -897,10 +909,32 @@ export const register: Register = on => {
   })
 
   on('command.run', { command: 'git-panel' }, async $ => {
-    await $.ui.open({ id: PANE, title: TITLE })
+    await openPane($)
     void refresh($, true)
 
     return { text: 'ソースコントロールのパネルを開きました。' }
+  })
+
+  // パネルを閉じたら、入力欄の横に開き直すボタンを出す
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (e.id === PANE && e.origin.kind === 'person') await update($, paneClosed, () => true)
+    return closed
+  })
+
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    if (!(await read($, paneClosed)) || e.props.maxColumns < REOPEN_COLUMNS) return next(e)
+    const elements = $.ui.resolve(e)
+    if (!('Client' in elements)) return next(e)
+    // ここにはボタン部品を置けないので、押されたことを知らせる小さな部品（reopen.tsx）を置く
+    return <elements.Client key={REOPEN} module="./reopen.tsx" props={REOPEN_LABEL} />
+  })
+
+  on('ui.message', async ($, e, next) => {
+    if (e.component !== 'BesidePrompt' || e.element !== REOPEN) return next(e)
+    await openPane($)
+    void refresh($, true)
+    return {}
   })
 
   // セッションのフォルダが変わったら確認し直す

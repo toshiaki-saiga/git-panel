@@ -1077,3 +1077,45 @@ for (const surface of ['terminal', 'desktop'] as const) {
     await ui.unmount()
   })
 }
+
+const BESIDE = {
+  plugin: 'git-panel',
+  component: 'BesidePrompt',
+  props: { maxColumns: 40, floatRows: 0, floatColumns: 0, isWorking: false, view: {} },
+} as const
+
+test('the Git button beside the prompt shows only while the panel is closed', async ($, on) => {
+  // 最初の値を決めて始め、パネルが書き込んだあとはその値を読む
+  let isClosed = false
+  let isWritten = false
+  const opened: string[] = []
+  on('state.get', (_, e, next) => (e.key === 'paneClosed' && !isWritten
+    ? { value: { value: isClosed, version: 0 } }
+    : next(e)))
+  on('state.set', (_, e, next) => {
+    if (e.key === 'paneClosed') {
+      isWritten = true
+      isClosed = e.value as boolean
+    }
+    return next(e)
+  })
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+    return { value: { isPlaced: true } }
+  })
+  on('process.run', () => ranWith(0))
+  on('clock.now', () => ({ value: 0 }))
+  on('session.cwd', () => ({ value: '/repo' }))
+
+  const hidden = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
+  expect(await hidden.find({ type: 'Client' })).toBe(undefined)
+  await hidden.unmount()
+
+  isClosed = true
+  const ui = await $.ui.mount({ ...BESIDE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Client', key: 'reopen' })).toBeTruthy()
+  await ui.post({ key: 'reopen', data: { open: true } })
+  expect(opened).toContain('git-panel')
+  expect(isClosed).toBe(false)
+  await ui.unmount()
+})

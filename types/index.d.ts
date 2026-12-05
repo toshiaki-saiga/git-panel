@@ -89,6 +89,8 @@ declare module 'claude-code' {
       confirmDeleteBranch: string | null
       /** 差分のパネルに出しているもの。閉じているときは null */
       diff: Shaped<DiffView | null>
+      /** パネルを自分で閉じたか。true の間は入力欄の横に「Git」ボタンを出す */
+      paneClosed: boolean
       /** 履歴に出す件数。「さらに50件」で増える */
       logLimit: number
       /**
