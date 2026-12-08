@@ -39,6 +39,8 @@ const diffView = atom({ plugin: 'git-panel', key: 'diff' } as const, null, { sha
 // 履歴に出す件数（最初は20件）と、開いているコミット
 const logLimit = atom({ plugin: 'git-panel', key: 'logLimit' } as const, 20)
 const openCommit = atom({ plugin: 'git-panel', key: 'openCommit' } as const, null, { shape: 'commit-1' })
+// Pull で自動では合流できなかったときの控え（ぶつかったファイル）。Claude に直してもらうボタンに使う
+const conflict = atom({ plugin: 'git-panel', key: 'conflict' } as const, null)
 // パネルを自分で閉じたか（閉じている間だけ、入力欄の横に「Git」ボタンを出す）
 const paneClosed = atom({ plugin: 'git-panel', key: 'paneClosed' } as const, false)
 // 入力欄の横のボタンを出すのに要る幅（文字数）
@@ -732,13 +734,18 @@ async function pull($: Dollar) {
     if (merged.exitCode !== 0) {
       const isConflict = (await git($, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).exitCode === 0
       if (isConflict) {
+        // 元に戻す前に、ぶつかったファイルを控えておく（Claude に直してもらうときに伝える）
+        const unmerged = await git($, ['diff', '--name-only', '--diff-filter=U'])
+        const files = unmerged.stdout.split('\n').map(line => line.trim()).filter(Boolean)
         await git($, ['merge', '--abort'])
+        await update($, conflict, () => ({ path: s.path, branch: s.branch, upstream: s.upstream ?? '', files }))
         await say($, 'error', '同じ箇所が GitHub と手元の両方で変わっているため、自動では合流できませんでした。取り込む前の状態に戻しています')
         return
       }
       await say($, 'error', `pullに失敗: ${firstLine(merged.stderr) || firstLine(merged.stdout)}`)
       return
     }
+    await update($, conflict, () => null)
     await say(
       $,
       'ok',
@@ -749,6 +756,62 @@ async function pull($: Dollar) {
   } finally {
     await update($, busy, () => null)
     await refresh($, false)
+  }
+}
+
+// git status の2文字の記号のうち、コンフリクトが解消されていないファイルを表すもの
+const UNMERGED_CODES = new Set(['UU', 'AA', 'DD', 'AU', 'UA', 'DU', 'UD'])
+
+export function unmergedFiles(files: FileChange[]): string[] {
+  return files.filter(f => UNMERGED_CODES.has(f.code)).map(f => f.path)
+}
+
+// コンフリクトを直してもらうときに Claude へ送る頼みごと。
+// pulled: Pull で合流できず元に戻した（合流からやり直してもらう）／null: 合流の途中で止まっている
+export function conflictRequest(files: string[], pulled: { branch: string; upstream: string } | null): string {
+  const list = files.length ? files.map(f => `- ${f}`).join('\n') : '- （ファイル名は git status で確かめてください）'
+  const start = pulled
+    ? [
+        `GitHub の変更（${pulled.upstream}）を、今のブランチ「${pulled.branch}」に取り込んで合流したいです。`,
+        'Git パネルで Pull したところ、同じ箇所が GitHub と手元の両方で変わっていて自動では合流できず、取り込む前の状態に戻しています。',
+        '',
+        'ぶつかったファイル:',
+        list,
+        '',
+        '次の順で進めてください。',
+        `1. git fetch のあと git merge ${pulled.upstream} で合流を始める`,
+      ]
+    : [
+        'このリポジトリは合流（マージなど）の途中で、コンフリクトが解消されていないファイルがあります。',
+        '',
+        'コンフリクトしているファイル:',
+        list,
+        '',
+        '次の順で進めてください。',
+        '1. git status で、何の途中か（マージ・リベースなど）を確かめる',
+      ]
+  return [
+    ...start,
+    '2. ぶつかった箇所ごとに、GitHub 側と手元側の変更を読み、両方の意図を活かす形で直す。どちらかを選ぶしかない箇所は、推測で決めずに私に聞く',
+    '3. 直した内容を、ファイルごとに非エンジニアにも分かる言葉で説明する',
+    '4. 合流のコミットと push は、私の許可を取ってから行う',
+  ].join('\n')
+}
+
+// 「Claude に直してもらう」ボタン。このセッションの Claude に頼みごとを送る
+async function askClaudeToResolve($: Dollar, files: string[], pulled: { branch: string; upstream: string } | null) {
+  try {
+    const sent = await $.prompt.submit({
+      text: conflictRequest(files, pulled),
+      consent: 'Git パネルの「Claude に直してもらう」を押した',
+    })
+    if ('drop' in sent && sent.drop) {
+      await say($, 'error', 'Claude に頼めませんでした。チャット欄から直接頼んでください')
+      return
+    }
+    await say($, 'info', 'Claude に頼みました。チャット欄で進み具合を確かめてください')
+  } catch (error) {
+    await say($, 'error', `Claude に頼めませんでした: ${String(error)}`)
   }
 }
 
@@ -1100,7 +1163,8 @@ export const register: Register = on => {
     const site = await read($, web)
     const prInfo = await read($, pr)
     const deleting = await read($, confirmDeleteBranch)
-    const folder = <Text dimColor wrap="truncate-middle">{where}</Text>
+    const lastConflict = await read($, conflict)
+    const folder =<Text dimColor wrap="truncate-middle">{where}</Text>
 
     const used = await read($, contextPercent)
     const bar = contextBar(used ?? 0, e.props.bodyColumns ?? 40)
@@ -1170,6 +1234,42 @@ export const register: Register = on => {
     const branchPr = prInfo && prInfo.path === where && prInfo.branch === s.branch ? prInfo : null
     const prUrl = isGitHub ? branchPr?.url ?? null : null
     const canCreatePr = isGitHub && s.branch !== BASE_BRANCH && branchPr !== null && branchPr.url === null
+    // コンフリクトの表示。合流の途中で止まっているもの（パネルの外で起きたものも含む）を先に見る。
+    // Pull で合流できなかった控えは、同じフォルダ・同じブランチで、まだ取り込めていない間だけ出す
+    const stuck = unmergedFiles(s.files)
+    const pulledConflict =
+      stuck.length === 0 && lastConflict && lastConflict.path === where && lastConflict.branch === s.branch && s.behind > 0
+        ? lastConflict
+        : null
+    const conflictBox = (stuck.length > 0 || pulledConflict) && (
+      <Box flexDirection="column" gap="xs" borderStyle="round" borderColor="warning" padding="sm">
+        <Text color="warning" weight="bold">
+          {stuck.length > 0 ? '⚠ コンフリクト中（合流の途中で止まっています）' : '⚠ 自動では合流できませんでした'}
+        </Text>
+        <Text dimColor>同じ箇所が GitHub と手元の両方で変わっているファイル:</Text>
+        {(stuck.length > 0 ? stuck : pulledConflict?.files ?? []).map(file => (
+          <Text key={`conflict-${file}`} wrap="truncate-middle">{`・${file}`}</Text>
+        ))}
+        <Box flexDirection="row" gap="sm" flexWrap="wrap">
+          <Button
+            key="ask-claude-conflict"
+            variant="primary"
+            label="🤖 Claude に直してもらう"
+            onPress={() =>
+              stuck.length > 0
+                ? askClaudeToResolve($, stuck, null)
+                : askClaudeToResolve($, pulledConflict?.files ?? [], {
+                    branch: pulledConflict?.branch ?? s.branch,
+                    upstream: pulledConflict?.upstream || s.upstream || `origin/${s.branch}`,
+                  })
+            }
+          />
+          {pulledConflict && (
+            <Button key="conflict-close" label="閉じる" dimColor onPress={() => update($, conflict, () => null)} />
+          )}
+        </Box>
+      </Box>
+    )
 
     // 区切り線: パネルの幅に合わせた本数の「─」。折り返さないよう幅の半分ほどにする
     const columns = Math.max(10, Math.floor((e.props.bodyColumns ?? 40) * 0.5))
@@ -1369,6 +1469,8 @@ export const register: Register = on => {
           {s.behind > 0 && <Text color="warning">↓ pullしていないコミット: {s.behind}件</Text>}
           {s.ahead > 0 && <Text color="warning">↑ pushしていないコミット: {s.ahead}件</Text>}
         </Box>
+
+        {conflictBox}
 
         <Box flexDirection="column" gap="sm">
           <Input

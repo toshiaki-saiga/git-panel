@@ -98,6 +98,11 @@ declare module 'claude-code' {
        * files が null なら読み込み中、note は読めなかった理由。path は確認したフォルダ
        */
       openCommit: Shaped<(CommitRef & { path: string; files: FileChange[] | null; note?: string }) | null>
+      /**
+       * Pull で自動では合流できず、元に戻したときの控え。path は確認したフォルダ、
+       * branch はそのときのブランチ、upstream は取り込もうとした先（例: origin/main）、files はぶつかったファイル
+       */
+      conflict: { path: string; branch: string; upstream: string; files: string[] } | null
     }
   }
 }

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { HEAD_COLOR, layout, rowSvg } from './graph'
-import { ago, commitFilesArgs, contextBar, diffArgs, diffHunks, diffTitle, kindOf, parseBranches, parseLog, parseNameStatus, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl } from './register'
+import { ago, commitFilesArgs, conflictRequest, contextBar, diffArgs, diffHunks, diffTitle, kindOf, parseBranches, parseLog, parseNameStatus, parseStatus, refTags, splitChanges, splitPrText, timeline, toWebUrl, unmergedFiles } from './register'
 import type { RefTag } from '../types'
 
 // Claude の返事に付く使用量（中身はテストに関係ない）
@@ -684,6 +684,79 @@ for (const c of pullCases) {
     if (!c.isMerged && !c.isConflict) expect(merge).toBe(undefined)
     expect(ran.includes('git merge --abort')).toBe(c.isAborted)
     expect(said.some(text => c.says.test(text))).toBe(true)
+    await ui.unmount()
+  })
+}
+
+test('conflicted files are read from the status codes', () => {
+  expect(unmergedFiles([
+    { code: 'UU', path: 'a.ts' },
+    { code: ' M', path: 'b.ts' },
+    { code: 'AA', path: 'c.ts' },
+    { code: 'DU', path: 'd.ts' },
+  ])).toEqual(['a.ts', 'c.ts', 'd.ts'])
+})
+
+test('the request to Claude names the files and asks before committing', () => {
+  const pulled = conflictRequest(['a.ts'], { branch: 'main', upstream: 'origin/main' })
+  expect(pulled).toContain('- a.ts')
+  expect(pulled).toContain('git merge origin/main')
+  expect(pulled).toContain('私の許可を取ってから')
+  const stuck = conflictRequest(['b.ts'], null)
+  expect(stuck).toContain('- b.ts')
+  expect(stuck.includes('git merge')).toBe(false)
+  expect(stuck).toContain('推測で決めずに私に聞く')
+})
+
+// コンフリクトの表示と「Claude に直してもらう」ボタン。
+// pulled: Pull で合流できず元に戻したあと／stuck: 合流の途中で止まっている（パネルの外で起きたものも含む）
+const conflictCases = [
+  { name: 'a pull that could not join offers to ask Claude', isStuck: false, title: /自動では合流できませんでした/, asks: /git merge origin\/main/ },
+  { name: 'a merge stopped midway offers to ask Claude', isStuck: true, title: /コンフリクト中/, asks: /合流（マージなど）の途中/ },
+] as const
+
+for (const c of conflictCases) {
+  test(c.name, async ($, on) => {
+    const sent: string[] = []
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('clock.after', () => ({ value: undefined }))
+    on('process.run', (_, e) => {
+      const args = e.argv.join(' ')
+      const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
+      if (args === 'git rev-list --count HEAD..@{u}') return ok('1\n')
+      if (args === 'git rev-list --count @{u}..HEAD') return ok('1\n')
+      if (args.startsWith('git merge --ff')) return { value: { exitCode: 1, stdout: 'CONFLICT (content)\n', stderr: '' } }
+      if (args === 'git rev-parse -q --verify MERGE_HEAD') return ok('abc\n')
+      if (args === 'git diff --name-only --diff-filter=U') return ok('src/a.ts\n')
+      return ok()
+    })
+    on('prompt.submit', (_, e) => {
+      sent.push(e.text)
+      return { text: e.text }
+    })
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: 1, behind: 1, files: c.isStuck ? [{ code: 'UU', path: 'src/a.ts' }] : [], checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    // 何も起きていなければボタンは出ない（Pull で合流できなかった場合）
+    if (!c.isStuck) {
+      expect(await ui.find({ type: 'Button', key: 'ask-claude-conflict' })).toBeFalsy()
+      await ui.press({ key: 'pull' })
+    }
+    expect(await ui.find({ type: 'Text', text: c.title })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /src\/a\.ts/ })).toBeTruthy()
+    await ui.press({ key: 'ask-claude-conflict' })
+    expect(sent.length).toBe(1)
+    expect(sent[0]).toContain('- src/a.ts')
+    expect(c.asks.test(sent[0] ?? '')).toBe(true)
     await ui.unmount()
   })
 }
