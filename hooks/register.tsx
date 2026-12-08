@@ -47,6 +47,8 @@ const REOPEN = 'reopen'
 const REOPEN_LABEL = '📂 Git'
 // PR の取り込み先（本流）
 const BASE_BRANCH = 'main'
+// pull で GitHub と手元の変更を合流させたときのコミットメッセージ
+const MERGE_MESSAGE = 'chore: GitHub の変更を取り込んで合流'
 const GH_ENV = { ...ENV, GH_PROMPT_DISABLED: '1' }
 
 // 「さらに50件」で増やす件数（最初の表示件数は logLimit の初期値の20件）
@@ -488,7 +490,7 @@ async function act($: Dollar, label: string, steps: string[][], done: string, fe
     for (const args of steps) {
       const ran = atTop ? await gitAtTop($, args, 120_000) : await git($, args, 120_000)
       if (ran.exitCode !== 0) {
-        const why = firstLine(ran.stderr) || firstLine(ran.stdout)
+        const why = reasonOf(ran.stderr) || firstLine(ran.stderr) || firstLine(ran.stdout)
         await say($, 'error', `${label}に失敗: ${why}`)
         return false
       }
@@ -693,8 +695,61 @@ async function switchTo($: Dollar, value: string) {
   await act($, 'ブランチの切り替え', [args], done, true)
 }
 
+// GitHub の変更を取り込む。手元にも push していないコミットがあるときは、両方を合流させる（マージ）。
+// 同じ箇所が両方で変わっていて自動で合流できないときは、取り込む前の状態に戻して止める
 async function pull($: Dollar) {
-  await act($, 'pull', [['pull', '--ff-only']], 'pullしました')
+  if (await read($, busy)) return
+  const s = await read($, status)
+  if (!s?.upstream) {
+    await say($, 'error', 'このブランチはまだ GitHub にないため、pull できません。先に「↑ Push」してください')
+    return
+  }
+  await update($, busy, () => 'pull')
+  await update($, message, () => null)
+
+  try {
+    const fetched = await git($, ['fetch', '--quiet'], 120_000)
+    if (fetched.exitCode !== 0) {
+      await say($, 'error', `pullに失敗: ${firstLine(fetched.stderr) || firstLine(fetched.stdout)}`)
+      return
+    }
+    // 状態の表示は古いことがあるので、件数は今ここで数え直す
+    const count = async (range: string) => Number((await git($, ['rev-list', '--count', range])).stdout.trim() || 0)
+    const behind = await count('HEAD..@{u}')
+    const ahead = await count('@{u}..HEAD')
+    if (behind === 0) {
+      await say($, 'ok', 'GitHub に新しい変更はありませんでした')
+      return
+    }
+    const isMerge = ahead > 0
+    // 合流に失敗して元に戻すとき、未コミットの変更まで巻き込まないよう、先にコミットしてもらう
+    if (isMerge && s.files.length > 0) {
+      await say($, 'error', 'GitHub と手元の両方に新しいコミットがあります。合流の前に、未コミットの変更をコミットしてください')
+      return
+    }
+    // --ff: 手元に新しいコミットがなければ、合流の記録を作らずにそのまま進める
+    const merged = await git($, ['merge', '--ff', '-m', MERGE_MESSAGE, '@{u}'], 120_000)
+    if (merged.exitCode !== 0) {
+      const isConflict = (await git($, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])).exitCode === 0
+      if (isConflict) {
+        await git($, ['merge', '--abort'])
+        await say($, 'error', '同じ箇所が GitHub と手元の両方で変わっているため、自動では合流できませんでした。取り込む前の状態に戻しています')
+        return
+      }
+      await say($, 'error', `pullに失敗: ${firstLine(merged.stderr) || firstLine(merged.stdout)}`)
+      return
+    }
+    await say(
+      $,
+      'ok',
+      isMerge ? 'GitHub の変更を取り込み、手元の変更と合流しました。「↑ Push」で GitHub に送ってください' : 'pullしました',
+    )
+  } catch (error) {
+    await say($, 'error', `pullに失敗: ${String(error)}`)
+  } finally {
+    await update($, busy, () => null)
+    await refresh($, false)
+  }
 }
 
 // 今いるブランチをローカルから削除する（GitHub 側には残す）。
@@ -1458,6 +1513,15 @@ export const register: Register = on => {
       </Box>,
     )
   })
+}
+
+// よくある失敗を、次に何をすればよいか分かる言葉に置き換える。当てはまらなければ空文字
+function reasonOf(stderr: string): string {
+  // GitHub 側に手元にないコミットがあり、push を断られた（1行目は送り先の「To …」なので、そのままでは伝わらない）
+  if (/\[rejected\].*\((non-fast-forward|fetch first)\)/.test(stderr)) {
+    return 'GitHub 側に手元にない変更があります。先に「↓ Pull」で取り込んでから、もう一度 Push してください'
+  }
+  return ''
 }
 
 function firstLine(text: string): string {

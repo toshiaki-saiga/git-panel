@@ -635,6 +635,89 @@ for (const c of deleteCases) {
   })
 }
 
+// pull。GitHub と手元の両方に新しいコミットがあれば合流させ、自動で合流できなければ元に戻す
+const pullCases = [
+  { name: 'pull fast-forwards when only GitHub has new commits', behind: 2, ahead: 0, files: [], isConflict: false, isMerged: true, isAborted: false, says: /^pullしました$/ },
+  { name: 'pull joins GitHub and local commits', behind: 1, ahead: 1, files: [], isConflict: false, isMerged: true, isAborted: false, says: /合流しました。「↑ Push」/ },
+  { name: 'pull undoes a merge that cannot join on its own', behind: 1, ahead: 1, files: [], isConflict: true, isMerged: false, isAborted: true, says: /自動では合流できませんでした/ },
+  { name: 'pull asks to commit first before joining', behind: 1, ahead: 1, files: [{ code: ' M', path: 'a.ts' }], isConflict: false, isMerged: false, isAborted: false, says: /未コミットの変更をコミットしてください/ },
+  { name: 'pull with nothing new says so', behind: 0, ahead: 1, files: [], isConflict: false, isMerged: false, isAborted: false, says: /新しい変更はありませんでした/ },
+] as const
+
+for (const c of pullCases) {
+  test(c.name, async ($, on) => {
+    const ran: string[] = []
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('clock.now', () => ({ value: 0 }))
+    on('clock.after', () => ({ value: undefined }))
+    on('process.run', (_, e) => {
+      const args = e.argv.join(' ')
+      ran.push(args)
+      const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
+      if (args === 'git rev-list --count HEAD..@{u}') return ok(`${c.behind}\n`)
+      if (args === 'git rev-list --count @{u}..HEAD') return ok(`${c.ahead}\n`)
+      if (args.startsWith('git merge --ff') && c.isConflict) {
+        return { value: { exitCode: 1, stdout: 'CONFLICT (content): Merge conflict in a.ts\n', stderr: '' } }
+      }
+      if (args === 'git rev-parse -q --verify MERGE_HEAD') return { value: { exitCode: c.isConflict ? 0 : 1, stdout: '', stderr: '' } }
+      return ok()
+    })
+    const said: string[] = []
+    on('state.set', (_, e, next) => {
+      if (e.key === 'message' && e.value) said.push((e.value as { text: string }).text)
+      return next(e)
+    })
+    on('state.get', (_, e, next) => {
+      if (e.key === 'status') {
+        return { value: { value: { shape: 'status-2', value: {
+          isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+          ahead: c.ahead, behind: c.behind, files: c.files, checkedAt: 0, fetchedAt: 0,
+        } }, version: 1 } }
+      }
+      return next(e)
+    })
+
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+    await ui.press({ key: 'pull' })
+    const merge = ran.find(args => args.startsWith('git merge --ff'))
+    if (c.isMerged) expect(merge).toBe('git merge --ff -m chore: GitHub の変更を取り込んで合流 @{u}')
+    if (!c.isMerged && !c.isConflict) expect(merge).toBe(undefined)
+    expect(ran.includes('git merge --abort')).toBe(c.isAborted)
+    expect(said.some(text => c.says.test(text))).toBe(true)
+    await ui.unmount()
+  })
+}
+
+test('a rejected push asks to pull first', async ($, on) => {
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('clock.now', () => ({ value: 0 }))
+  on('process.run', (_, e) => {
+    if (e.argv.join(' ') === 'git push') {
+      return { value: { exitCode: 1, stdout: '', stderr: 'To https://github.com/o/r.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\n' } }
+    }
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  const said: string[] = []
+  on('state.set', (_, e, next) => {
+    if (e.key === 'message' && e.value) said.push((e.value as { text: string }).text)
+    return next(e)
+  })
+  on('state.get', (_, e, next) => {
+    if (e.key === 'status') {
+      return { value: { value: { shape: 'status-2', value: {
+        isRepo: true, path: '/repo', reason: '', branch: 'main', upstream: 'origin/main',
+        ahead: 1, behind: 0, files: [], checkedAt: 0, fetchedAt: 0,
+      } }, version: 1 } }
+    }
+    return next(e)
+  })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'push' })
+  expect(said).toContain('pushに失敗: GitHub 側に手元にない変更があります。先に「↓ Pull」で取り込んでから、もう一度 Push してください')
+  await ui.unmount()
+})
+
 test('cancel leaves the branch alone', async ($, on) => {
   const ran: string[] = []
   on('session.cwd', () => ({ value: '/repo' }))
