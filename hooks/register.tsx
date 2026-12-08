@@ -709,10 +709,21 @@ async function deleteBranch($: Dollar, name: string) {
     await say($, 'error', '未コミットの変更があります。コミットするか破棄してから削除してください')
     return
   }
+  // main が別の作業フォルダ（worktree）で開かれていると、ここでは main に切り替えられない。
+  // 別のフォルダを勝手に触らないよう、そちらで削除するよう案内して止める
+  const elsewhere = await baseOpenElsewhere($)
+  if (elsewhere) {
+    await say(
+      $,
+      'error',
+      `${BASE_BRANCH} は別の作業フォルダ（${elsewhere}）で開かれているため、ここでは削除できません。そのフォルダで開いたパネルから削除してください`,
+    )
+    return
+  }
   // GitHub 上でマージされた分も判断に入れるため、先に GitHub を確認する（失敗しても手元の情報で判断する）
   await git($, ['fetch', '--prune', '--quiet'], 60_000)
   const isIn = async (base: string) =>
-    (await git($, ['merge-base', '--is-ancestor', name, base])).exitCode === 0
+    (await git($, ['merge-base', '--is-ancestor', name, base])).exitCode === 0 || (await hasAllChanges($, name, base))
   if (!(await isIn(BASE_BRANCH)) && !(await isIn(`origin/${BASE_BRANCH}`))) {
     await say($, 'error', `「${name}」には ${BASE_BRANCH} に取り込まれていない変更があるため、削除しませんでした`)
     return
@@ -725,6 +736,32 @@ async function deleteBranch($: Dollar, name: string) {
     `「${name}」をローカルから削除し、${BASE_BRANCH} に切り替えました`,
     true,
   )
+}
+
+// main が今の作業フォルダ以外の worktree で開かれていれば、そのフォルダの場所を返す
+async function baseOpenElsewhere($: Dollar): Promise<string | null> {
+  const top = (await git($, ['rev-parse', '--show-toplevel'])).stdout.trim()
+  const list = await git($, ['worktree', 'list', '--porcelain'])
+  if (list.exitCode !== 0) return null
+  // 1つの worktree ごとに空行で区切られ、「worktree 場所」「branch refs/heads/名前」の行を持つ
+  for (const block of list.stdout.split(/\n\s*\n/)) {
+    const lines = block.split('\n')
+    const path = lines.find(l => l.startsWith('worktree '))?.slice('worktree '.length)
+    const isBase = lines.includes(`branch refs/heads/${BASE_BRANCH}`)
+    if (path && isBase && path !== top) return path
+  }
+  return null
+}
+
+// ブランチの変更がすべて base に入っているか。
+// GitHub の「Squash and merge」ではコミットがまとめ直されるので、コミットの親子関係では判断できない。
+// 代わりに「base にこのブランチを合流させても、中身が1文字も変わらない」ことで確かめる
+async function hasAllChanges($: Dollar, name: string, base: string): Promise<boolean> {
+  const merged = await git($, ['merge-tree', '--write-tree', base, name])
+  const now = await git($, ['rev-parse', `${base}^{tree}`])
+  const mergedTree = firstLine(merged.stdout)
+  const baseTree = now.stdout.trim()
+  return merged.exitCode === 0 && now.exitCode === 0 && mergedTree !== '' && mergedTree === baseTree
 }
 
 // GitHub CLI（gh）を動かす。入っていないときは例外になる

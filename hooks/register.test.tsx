@@ -562,10 +562,14 @@ for (const c of prPress) {
 }
 
 // ブランチの削除。確認のあと、main に取り込み済みで未コミットの変更がないときだけ消す
+// isSquashed: コミットの親子では取り込まれていないが、合流させても main の中身が変わらない（Squash and merge 済み）
+// isMainElsewhere: main が別の作業フォルダ（worktree）で開かれている
 const deleteCases = [
-  { name: 'a merged branch is deleted after the confirmation', isMerged: true, files: [], isDeleted: true, says: /削除し、main に切り替えました/ },
-  { name: 'a branch with changes not in main is kept', isMerged: false, files: [], isDeleted: false, says: /取り込まれていない変更があるため/ },
-  { name: 'uncommitted changes stop the deletion', isMerged: true, files: [{ code: ' M', path: 'a.ts' }], isDeleted: false, says: /未コミットの変更があります/ },
+  { name: 'a merged branch is deleted after the confirmation', isMerged: true, isSquashed: false, isMainElsewhere: false, files: [], isDeleted: true, says: /削除し、main に切り替えました/ },
+  { name: 'a squash-merged branch is deleted', isMerged: false, isSquashed: true, isMainElsewhere: false, files: [], isDeleted: true, says: /削除し、main に切り替えました/ },
+  { name: 'a branch with changes not in main is kept', isMerged: false, isSquashed: false, isMainElsewhere: false, files: [], isDeleted: false, says: /取り込まれていない変更があるため/ },
+  { name: 'uncommitted changes stop the deletion', isMerged: true, isSquashed: false, isMainElsewhere: false, files: [{ code: ' M', path: 'a.ts' }], isDeleted: false, says: /未コミットの変更があります/ },
+  { name: 'main open in another worktree stops the deletion with guidance', isMerged: true, isSquashed: false, isMainElsewhere: true, files: [], isDeleted: false, says: /別の作業フォルダ（\/other）で開かれているため/ },
 ] as const
 
 for (const c of deleteCases) {
@@ -580,6 +584,20 @@ for (const c of deleteCases) {
       ran.push(args)
       if (args.startsWith('git merge-base --is-ancestor')) {
         return { value: { exitCode: c.isMerged ? 0 : 1, stdout: '', stderr: '' } }
+      }
+      // 合流させた結果の中身と、main の今の中身。Squash and merge 済みなら同じになる
+      if (args.startsWith('git merge-tree --write-tree')) {
+        return { value: { exitCode: 0, stdout: c.isSquashed ? 'tree-main\n' : 'tree-merged\n', stderr: '' } }
+      }
+      if (args.startsWith('git rev-parse') && args.endsWith('^{tree}')) {
+        return { value: { exitCode: 0, stdout: 'tree-main\n', stderr: '' } }
+      }
+      if (args === 'git rev-parse --show-toplevel') return { value: { exitCode: 0, stdout: '/repo\n', stderr: '' } }
+      if (args === 'git worktree list --porcelain') {
+        const main = c.isMainElsewhere
+          ? 'worktree /other\nHEAD abc\nbranch refs/heads/main\n'
+          : 'worktree /other\nHEAD abc\nbranch refs/heads/feature/b\n'
+        return { value: { exitCode: 0, stdout: `worktree /repo\nHEAD def\nbranch refs/heads/feature/a\n\n${main}`, stderr: '' } }
       }
       // 削除のあとの確認では main にいる
       if (args.startsWith('git status')) return { value: { exitCode: 0, stdout: '## main...origin/main\n', stderr: '' } }
