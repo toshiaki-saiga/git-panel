@@ -60,12 +60,13 @@ const COMMIT_FILES_MAX = 100
 // 使用割合の色の切り替え（%）。この値を超えたら黄色・赤にする
 const CONTEXT_WARN = 30
 const CONTEXT_ERROR = 50
-// 1本の線のバー。区切り線（─）より少し太い「▃」で描く。使った分は白に近いグレー（30%超で黄・50%超で赤）、残りは濃いグレー
+// 1本の線のバー。区切り線（─）より少し太い「▃」で描く。使った分は文字色（30%超で黄・50%超で赤）、残りは薄い線の色
 const BAR_FILLED = '▃'
 const BAR_EMPTY = '▃'
-// バーの色（ダーク表示向け）。真っ白は目が疲れるので少しグレー寄りにし、残りは背景になじむ濃いグレー
-const BAR_USED_COLOR = '#C8C8C8'
-const BAR_REST_COLOR = '#3A3A3A'
+// バーの色。固定の色だとライト表示で「使った分」と「残り」が逆に見えるので、テーマの色名を使って
+// ライト／ダークに合わせて自動で切り替える（使った分＝文字色：ライトでは黒・ダークでは白、残り＝薄い線の色）
+const BAR_USED_COLOR = 'text'
+const BAR_REST_COLOR = 'subtle'
 const SEP = '\x1f'
 
 const OK_CLEAR_MS = 4_000
